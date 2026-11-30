@@ -599,8 +599,13 @@ ostree_content_stream_parse (gboolean compressed, GInputStream *input, guint64 i
 
   if (!g_input_stream_read_all (input, &archive_header_size, 4, &bytes_read, cancellable, error))
     return FALSE;
+  if (bytes_read != 4)
+    return glnx_throw (error, "Corrupted archive file; truncated file header size");
   archive_header_size = GUINT32_FROM_BE (archive_header_size);
-  if (archive_header_size > input_length)
+  /* The header is preceded by its own 4 byte length and 4 bytes of alignment
+   * padding, so the object has to be at least that much larger than the header.
+   * This is also what keeps the content size computed below from underflowing. */
+  if (input_length < 8 || archive_header_size > input_length - 8)
     return glnx_throw (error, "File header size %u exceeds size %" G_GUINT64_FORMAT,
                        (guint)archive_header_size, input_length);
   else if (archive_header_size == 0)
@@ -609,10 +614,16 @@ ostree_content_stream_parse (gboolean compressed, GInputStream *input, guint64 i
   /* Skip over padding */
   if (!g_input_stream_read_all (input, dummy, 4, &bytes_read, cancellable, error))
     return FALSE;
+  if (bytes_read != 4)
+    return glnx_throw (error, "Corrupted archive file; truncated file header padding");
 
   g_autofree guchar *buf = g_malloc (archive_header_size);
   if (!g_input_stream_read_all (input, buf, archive_header_size, &bytes_read, cancellable, error))
     return FALSE;
+  /* g_input_stream_read_all() also returns TRUE on a short read at end of
+   * stream, which would leave the rest of @buf uninitialized. */
+  if (bytes_read != archive_header_size)
+    return glnx_throw (error, "Corrupted archive file; truncated file header");
   /* Parse the header as untrusted regardless of @trusted: @trusted refers to the
    * file content, which is not part of this variant, whereas these header bytes
    * come straight off disk/the network.  A trusted variant skips normal-form
@@ -1997,8 +2008,15 @@ zlib_file_header_parse (GVariant *metadata, GFileInfo **out_file_info, GVariant 
   uid = GUINT32_FROM_BE (uid);
   gid = GUINT32_FROM_BE (gid);
   mode = GUINT32_FROM_BE (mode);
+  /* g_file_info_set_size() takes a signed goffset, and
+   * ostree_raw_file_to_content_stream() adds the size to the header length, so
+   * a value that doesn't fit would come back out negative and wrap. */
+  const guint64 content_size = GUINT64_FROM_BE (size);
+  if (content_size > (guint64)G_MAXINT64)
+    return glnx_throw (error, "Corrupted archive file; invalid size %" G_GUINT64_FORMAT,
+                       content_size);
   g_autoptr (GFileInfo) ret_file_info = _ostree_mode_uidgid_to_gfileinfo (mode, uid, gid);
-  g_file_info_set_size (ret_file_info, GUINT64_FROM_BE (size));
+  g_file_info_set_size (ret_file_info, content_size);
 
   if (S_ISREG (mode))
     {
