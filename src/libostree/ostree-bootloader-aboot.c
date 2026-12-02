@@ -29,7 +29,7 @@
 /* This is specific to aboot and zipl today, but in the future we could also
  * use it for the grub2-mkconfig case.
  */
-static const char aboot_requires_execute_path[] = "boot/ostree-bootloader-update.stamp";
+static const char aboot_requires_execute_path[] = "ostree-bootloader-update.stamp";
 
 struct _OstreeBootloaderAboot
 {
@@ -68,8 +68,11 @@ _ostree_bootloader_aboot_write_config (OstreeBootloader *bootloader, int bootver
 {
   OstreeBootloaderAboot *self = OSTREE_BOOTLOADER_ABOOT (bootloader);
 
+  if (!_ostree_sysroot_ensure_boot_fd (self->sysroot, error))
+    return FALSE;
+
   /* Write our stamp file */
-  if (!glnx_file_replace_contents_at (self->sysroot->sysroot_fd, aboot_requires_execute_path,
+  if (!glnx_file_replace_contents_at (self->sysroot->boot_fd, aboot_requires_execute_path,
                                       (guint8 *)"", 0, GLNX_FILE_REPLACE_NODATASYNC, cancellable,
                                       error))
     return FALSE;
@@ -144,12 +147,15 @@ _ostree_bootloader_aboot_post_bls_sync (OstreeBootloader *bootloader, int bootve
 {
   OstreeBootloaderAboot *self = OSTREE_BOOTLOADER_ABOOT (bootloader);
 
+  if (!_ostree_sysroot_ensure_boot_fd (self->sysroot, error))
+    return FALSE;
+
   /* Note that unlike the grub2-mkconfig backend, we make no attempt to
    * chroot().
    */
   // g_assert (self->sysroot->booted_deployment);
 
-  if (!glnx_fstatat_allow_noent (self->sysroot->sysroot_fd, aboot_requires_execute_path, NULL, 0,
+  if (!glnx_fstatat_allow_noent (self->sysroot->boot_fd, aboot_requires_execute_path, NULL, 0,
                                  error))
     return FALSE;
 
@@ -182,7 +188,7 @@ _ostree_bootloader_aboot_post_bls_sync (OstreeBootloader *bootloader, int bootve
       return FALSE;
     }
 
-  if (!glnx_unlinkat (self->sysroot->sysroot_fd, aboot_requires_execute_path, 0, error))
+  if (!glnx_unlinkat (self->sysroot->boot_fd, aboot_requires_execute_path, 0, error))
     {
       return FALSE;
     }
