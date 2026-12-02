@@ -525,6 +525,104 @@ test_commit_sizes_short_entry (void)
   g_assert_null (entries);
 }
 
+/* Serialize @header into the length prefixed, 8 byte aligned framing used by
+ * content objects: a big-endian u32 header length, 4 NUL bytes, the header. */
+static GBytes *
+content_object_header_bytes (GVariant *header)
+{
+  g_autoptr (GByteArray) buf = g_byte_array_new ();
+  const guint32 header_size_be = GUINT32_TO_BE ((guint32)g_variant_get_size (header));
+  const guint8 padding[4] = { 0 };
+
+  g_byte_array_append (buf, (const guint8 *)&header_size_be, sizeof (header_size_be));
+  g_byte_array_append (buf, padding, sizeof (padding));
+  g_byte_array_append (buf, g_variant_get_data (header), g_variant_get_size (header));
+
+  return g_byte_array_free_to_bytes (g_steal_pointer (&buf));
+}
+
+static void
+test_content_stream_parse_invalid_sizes (void)
+{
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GVariant) xattrs
+      = g_variant_ref_sink (g_variant_new_array (G_VARIANT_TYPE ("(ayay)"), NULL, 0));
+
+  /* An archive object whose header claims a size that doesn't fit in the
+   * goffset a GFileInfo size is stored in */
+  {
+    g_autoptr (GVariant) header
+        = g_variant_ref_sink (g_variant_new ("(tuuuus@a(ayay))", GUINT64_TO_BE (G_MAXUINT64), 0, 0,
+                                             GUINT32_TO_BE (S_IFREG | 0644), 0, "", xattrs));
+    g_autoptr (GBytes) bytes = content_object_header_bytes (header);
+    g_autoptr (GInputStream) in = g_memory_input_stream_new_from_bytes (bytes);
+    g_autoptr (GInputStream) out_in = NULL;
+    g_autoptr (GFileInfo) out_info = NULL;
+
+    g_assert (!ostree_content_stream_parse (TRUE, in, g_bytes_get_size (bytes), FALSE, &out_in,
+                                            &out_info, NULL, NULL, &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_FAILED);
+    g_clear_error (&error);
+  }
+
+  /* An object shorter than its header plus the 8 bytes of framing in front of
+   * it; the content size must not be computed from the difference */
+  {
+    g_autoptr (GVariant) header = g_variant_ref_sink (
+        g_variant_new ("(uuuus@a(ayay))", 0, 0, GUINT32_TO_BE (S_IFREG | 0644), 0, "", xattrs));
+    g_autoptr (GBytes) bytes = content_object_header_bytes (header);
+    g_autoptr (GInputStream) in = g_memory_input_stream_new_from_bytes (bytes);
+    g_autoptr (GInputStream) out_in = NULL;
+    g_autoptr (GFileInfo) out_info = NULL;
+
+    g_assert (!ostree_content_stream_parse (FALSE, in, g_bytes_get_size (bytes) - 1, FALSE, &out_in,
+                                            &out_info, NULL, NULL, &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_FAILED);
+    g_clear_error (&error);
+  }
+}
+
+/* Feed only the first @truncated_size bytes of @bytes to
+ * ostree_content_stream_parse() while still declaring the full object length,
+ * so that the framing size check passes and only a short read can reject it.
+ * @expected_suffix identifies which read the object was truncated in. */
+static void
+assert_content_stream_parse_truncated (GBytes *bytes, gsize truncated_size,
+                                       const char *expected_suffix)
+{
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GInputStream) out_in = NULL;
+  g_autoptr (GFileInfo) out_info = NULL;
+
+  g_assert_cmpuint (truncated_size, <, g_bytes_get_size (bytes));
+  g_autoptr (GInputStream) in = g_memory_input_stream_new_from_data (g_bytes_get_data (bytes, NULL),
+                                                                     (gssize)truncated_size, NULL);
+
+  g_assert (!ostree_content_stream_parse (FALSE, in, g_bytes_get_size (bytes), FALSE, &out_in,
+                                          &out_info, NULL, NULL, &error));
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_FAILED);
+  g_assert_true (g_str_has_suffix (error->message, expected_suffix));
+}
+
+static void
+test_content_stream_parse_truncated (void)
+{
+  g_autoptr (GVariant) xattrs
+      = g_variant_ref_sink (g_variant_new_array (G_VARIANT_TYPE ("(ayay)"), NULL, 0));
+  g_autoptr (GVariant) header = g_variant_ref_sink (
+      g_variant_new ("(uuuus@a(ayay))", 0, 0, GUINT32_TO_BE (S_IFREG | 0644), 0, "", xattrs));
+  g_autoptr (GBytes) bytes = content_object_header_bytes (header);
+
+  /* Truncated inside the 4 byte header length */
+  assert_content_stream_parse_truncated (bytes, 2, "truncated file header size");
+  /* Truncated inside the 4 bytes of padding behind it */
+  assert_content_stream_parse_truncated (bytes, 6, "truncated file header padding");
+  /* Truncated inside the header itself; the rest of the buffer must not be
+   * handed to the variant parser uninitialized */
+  assert_content_stream_parse_truncated (bytes, g_bytes_get_size (bytes) - 1,
+                                         "truncated file header");
+}
+
 static void
 compare_xattrs (GVariant *orig, GVariant *new)
 {
@@ -827,6 +925,8 @@ main (int argc, char **argv)
   g_test_add_func ("/remotename", test_validate_remotename);
   g_test_add_func ("/big-metadata", test_big_metadata);
   g_test_add_func ("/commit-sizes-short-entry", test_commit_sizes_short_entry);
+  g_test_add_func ("/content-stream-parse-invalid-sizes", test_content_stream_parse_invalid_sizes);
+  g_test_add_func ("/content-stream-parse-truncated", test_content_stream_parse_truncated);
   g_test_add_func ("/read-xattrs", test_read_xattrs);
   g_test_add_func ("/dirmeta-xattrs", test_dirmeta_xattrs);
   g_test_add_func ("/dirtree-duplicate-name", test_dirtree_duplicate_name);
