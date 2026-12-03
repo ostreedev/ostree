@@ -26,7 +26,7 @@ skip_without_user_xattrs
 
 setup_test_repository "bare"
 
-echo "1..13"
+echo "1..15"
 
 cd ${test_tmpdir}
 mkdir mnt
@@ -118,6 +118,44 @@ setfattr -n user.foo -v bar mnt/anewfile-for-fuse
 getfattr -d -m . mnt/anewfile-for-fuse > out.txt
 assert_file_has_content_literal out.txt 'user.foo="bar"'
 echo "ok new xattrs"
+
+# A no-follow read of a symlink must report the link's own xattrs, not the
+# target's, while an ordinary dereferencing read still sees the target's.
+if getfattr -h -n user.foo mnt/anewfile-for-fuse-link >out.txt 2>/dev/null; then
+    assert_not_reached "read target xattr via symlink"
+fi
+getfattr -d -m . mnt/anewfile-for-fuse-link > out.txt
+assert_file_has_content_literal out.txt 'user.foo="bar"'
+
+echo "ok no xattr read via symlink"
+
+# Setting an xattr on a symlink itself (setfattr -h) must not reach the
+# hardlinked file it points to.  The kernel refuses user.* on symlinks, so
+# this needs trusted.*, which in turn needs CAP_SYS_ADMIN plus a backing
+# filesystem that stores it; probe for both before relying on it.
+ln -s firstfile trusted-xattr-probe-link
+if setfattr -h -n trusted.probe -v bar trusted-xattr-probe-link 2>err.txt \
+   && getfattr -h -n trusted.probe trusted-xattr-probe-link 2>/dev/null | grep -q 'trusted.probe="bar"'; then
+    have_trusted_xattrs=true
+else
+    have_trusted_xattrs=false
+fi
+rm trusted-xattr-probe-link
+
+if ${have_trusted_xattrs}; then
+    ln -s firstfile mnt/firstfile-xattr-link
+    setfattr -h -n trusted.foo -v bar mnt/firstfile-xattr-link
+    # The xattr landed on the symlink, so the test would catch a regression
+    getfattr -h -n trusted.foo mnt/firstfile-xattr-link > out.txt
+    assert_file_has_content_literal out.txt 'trusted.foo="bar"'
+    if getfattr -n trusted.foo checkout-test2/firstfile 2>/dev/null | grep -q trusted.foo; then
+        assert_not_reached "set xattr on linked file via symlink"
+    fi
+    rm mnt/firstfile-xattr-link
+    echo "ok no xattr via symlink"
+else
+    echo "ok no xattr via symlink # SKIP trusted.* xattrs unavailable: $(cat err.txt)"
+fi
 
 rm mnt/baz/cow
 assert_not_has_file checkout-test2/baz/cow
