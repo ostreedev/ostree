@@ -23,7 +23,7 @@ set -euo pipefail
 
 setup_fake_remote_repo1 "archive"
 
-echo '1..7'
+echo '1..8'
 
 cd ${test_tmpdir}
 mkdir repo
@@ -228,3 +228,15 @@ if ${CMD_PREFIX} ostree --repo=repo refs -A --create foobar nonexistent 2>err.tx
 fi
 assert_file_has_content_literal err.txt 'Cannot create alias to non-existent ref'
 echo "ok ref no broken alias"
+
+# A ref file has to hold a checksum: ostree_repo_list_refs() hands the contents
+# back as one, and callers build loose object paths out of it.
+for refdata in '' 'notachecksum' '../outside'; do
+    printf '%s\n' "${refdata}" > repo/refs/heads/corrupt
+    if ${CMD_PREFIX} ostree --repo=repo refs > refs.txt 2>err.txt; then
+        fatal "Listed refs with ref file contents '${refdata}'"
+    fi
+    assert_file_has_content err.txt 'Invalid rev'
+done
+rm repo/refs/heads/corrupt
+echo "ok invalid ref contents"

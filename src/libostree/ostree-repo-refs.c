@@ -41,6 +41,16 @@ add_ref_to_set (const char *remote, const char *collection_id, int base_fd, cons
 
   g_strchomp (contents);
 
+  /* Callers use this value as a checksum, including to build loose object
+   * paths, so don't hand back a ref file that doesn't hold one.  Erroring out
+   * rather than skipping the ref keeps prune from treating the commit it
+   * points at as unreachable. */
+  if (!ostree_validate_checksum_string (contents, error))
+    {
+      g_free (contents);
+      return glnx_prefix_error (error, "Reading ref '%s'", path);
+    }
+
   if (collection_id == NULL)
     {
       g_autoptr (GString) refname = g_string_new ("");
