@@ -72,20 +72,26 @@ maybe_prune_loose_object (OtPruneData *data, OstreeRepoPruneFlags flags, GVarian
               ssize_t size;
               char loose_path_buf[_OSTREE_LOOSE_PATH_MAX];
               char target_checksum[OSTREE_SHA256_STRING_LEN + 1];
-              char target_buf[_OSTREE_LOOSE_PATH_MAX + _OSTREE_PAYLOAD_LINK_PREFIX_LEN];
+              char target_buf[_OSTREE_LOOSE_PATH_MAX + _OSTREE_PAYLOAD_LINK_PREFIX_LEN + 1];
 
               _ostree_loose_path (loose_path_buf, checksum, OSTREE_OBJECT_TYPE_PAYLOAD_LINK,
                                   data->repo->mode);
               size = readlinkat (data->repo->objects_dir_fd, loose_path_buf, target_buf,
-                                 sizeof (target_buf));
+                                 sizeof (target_buf) - 1);
               if (size < 0)
                 return glnx_throw_errno_prefix (error, "readlinkat");
+              target_buf[size] = '\0';
 
-              if (size < OSTREE_SHA256_STRING_LEN + _OSTREE_PAYLOAD_LINK_PREFIX_LEN)
-                return glnx_throw (error, "invalid data size for %s", loose_path_buf);
+              if (size < (ssize_t)_OSTREE_PAYLOAD_LINK_TARGET_MIN_LEN)
+                return glnx_throw (error,
+                                   "invalid data size for %s; expected>=%" G_GSIZE_FORMAT
+                                   " found=%" G_GSSIZE_FORMAT,
+                                   loose_path_buf, (gsize)_OSTREE_PAYLOAD_LINK_TARGET_MIN_LEN,
+                                   (gssize)size);
 
-              sprintf (target_checksum, "%.2s%.62s", target_buf + _OSTREE_PAYLOAD_LINK_PREFIX_LEN,
-                       target_buf + _OSTREE_PAYLOAD_LINK_PREFIX_LEN + 3);
+              snprintf (target_checksum, sizeof (target_checksum), "%.2s%.62s",
+                        target_buf + _OSTREE_PAYLOAD_LINK_PREFIX_LEN,
+                        target_buf + _OSTREE_PAYLOAD_LINK_PREFIX_LEN + 3);
 
               g_autoptr (GVariant) target_key
                   = ostree_object_name_serialize (target_checksum, OSTREE_OBJECT_TYPE_FILE);

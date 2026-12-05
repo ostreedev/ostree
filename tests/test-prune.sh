@@ -401,4 +401,19 @@ for i in {1..10}; do
 done
 tap_ok commit and prune together
 
+# A payload-link target that is too short to hold a whole checksum has to be
+# rejected rather than parsed past the end of the readlinkat() result.
+rm -rf payload-link-repo
+ostree_repo_init payload-link-repo --mode=bare-user
+mkdir -p payload-link-repo/objects/aa
+# "../" + the two character fanout prefix + "/" + 61 characters, i.e. one
+# character short of a checksum.
+ln -s "../ab/$(printf '1%.0s' $(seq 61))" \
+    "payload-link-repo/objects/aa/$(printf '2%.0s' $(seq 62)).payload-link"
+if ${CMD_PREFIX} ostree --repo=payload-link-repo prune 2>truncated-payload-link.txt; then
+    assert_not_reached "prune accepted a truncated payload-link target"
+fi
+assert_file_has_content truncated-payload-link.txt 'invalid data size'
+tap_ok prune rejects a truncated payload-link target
+
 tap_end
