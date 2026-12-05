@@ -111,10 +111,40 @@ test_ostree_parse_rfc2616_date_time (void)
 #endif
 }
 
+static void
+test_http_dates (void)
+{
+  const struct
+  {
+    const char *input;
+    gboolean valid;
+    gint64 expected;
+  } cases[] = {
+    { "Fri, 31 Dec 9999 23:59:60 GMT", TRUE, G_GINT64_CONSTANT (253402300800) },
+    { "Sat, 31 Dec 2016 23:59:60 GMT", TRUE, 1483228800 },
+    { "Sun Nov  6 08:49:37 1994", TRUE, 784111777 },
+    { "Wed Oct 21 07:28:00 2015", TRUE, 1445412480 },
+    { "Wed, 31 Dec 1969 23:59:59 GMT", TRUE, -1 },
+    { "01 Jan 2099", FALSE },
+    { "Sunday, 06-Nov-94 08:49:37 UTC", FALSE },
+    { "Sun Nov 6 08:49:37 1994", FALSE },
+  };
+  for (size_t i = 0; i < G_N_ELEMENTS (cases); i++)
+    {
+      gint64 timestamp;
+      gboolean valid
+          = _ostree_parse_http_date (cases[i].input, strlen (cases[i].input), &timestamp);
+      g_assert_cmpint (valid, ==, cases[i].valid);
+      if (valid)
+        g_assert_cmpint (timestamp, ==, cases[i].expected);
+    }
+}
+
 int
 main (int argc, char **argv)
 {
   g_test_init (&argc, &argv, NULL);
   g_test_add_func ("/ostree_parse_rfc2616_date_time", test_ostree_parse_rfc2616_date_time);
+  g_test_add_func ("/http-dates", test_http_dates);
   return g_test_run ();
 }
