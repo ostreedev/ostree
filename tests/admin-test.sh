@@ -256,6 +256,12 @@ ${CMD_PREFIX} ostree admin set-default 1
 assert_file_has_content sysroot/boot/loader/entries/ostree-3.conf "^title.*TestOS 42 1.0.10"
 ${CMD_PREFIX} ostree admin set-default 1
 assert_file_has_content sysroot/boot/loader/entries/ostree-3.conf "^title.*TestOS 42 1.0.10"
+for index in blah '' 1blah; do
+    if ${CMD_PREFIX} ostree admin set-default "${index}" 2>err.txt; then
+        fatal "set-default parsed index '${index}'"
+    fi
+    assert_file_has_content_literal err.txt "error: Invalid index: ${index}"
+done
 
 echo "ok set-default"
 
