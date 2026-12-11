@@ -973,9 +973,9 @@ _try_clone_from_payload_link (OstreeRepo *self, OstreeRepo *dest_repo, const cha
         }
       target_buf[size] = '\0';
 
-      const size_t expected_len = OSTREE_SHA256_STRING_LEN + _OSTREE_PAYLOAD_LINK_PREFIX_LEN;
-      if (size < OSTREE_SHA256_STRING_LEN + _OSTREE_PAYLOAD_LINK_PREFIX_LEN)
-        return glnx_throw (error, "invalid data size for %s; expected=%llu found=%llu",
+      const size_t expected_len = _OSTREE_PAYLOAD_LINK_TARGET_MIN_LEN;
+      if (size < (ssize_t)expected_len)
+        return glnx_throw (error, "invalid data size for %s; expected>=%llu found=%llu",
                            loose_path_buf, (unsigned long long)expected_len,
                            (unsigned long long)size);
 

@@ -58,6 +58,11 @@ G_BEGIN_DECLS
 
 #define _OSTREE_PAYLOAD_LINK_PREFIX "../"
 #define _OSTREE_PAYLOAD_LINK_PREFIX_LEN (sizeof (_OSTREE_PAYLOAD_LINK_PREFIX) - 1)
+/* A payload-link target is the prefix, the two character fanout prefix, `/`,
+ * the remaining 62 checksum characters, and an object suffix.  All but the
+ * suffix have to be present for the target checksum to be parsed out of it. */
+#define _OSTREE_PAYLOAD_LINK_TARGET_MIN_LEN \
+  (_OSTREE_PAYLOAD_LINK_PREFIX_LEN + 2 + 1 + (OSTREE_SHA256_STRING_LEN - 2))
 
 /* Well-known keys for the additional metadata field in a commit in a ref entry
  * in a summary file. */
