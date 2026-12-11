@@ -219,6 +219,10 @@ if ${CMD_PREFIX} ostree admin undeploy 4294967296 2>err.txt; then
     fatal "undeploy parsed index that does not fit in an int"
 fi
 assert_file_has_content_literal err.txt 'error: Index too large: 4294967296'
+if ${CMD_PREFIX} ostree admin undeploy ' -18446744073709551615' 2>err.txt; then
+    fatal "undeploy parsed negative index"
+fi
+assert_file_has_content_literal err.txt 'error: Invalid index:  -18446744073709551615'
 echo "ok undeploy error invalid int"
 
 # we now have 5 deployments, let's bring that back down to 1

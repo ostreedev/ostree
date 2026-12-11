@@ -111,12 +111,12 @@ ot_admin_builtin_pin (int argc, char **argv, OstreeCommandInvocation *invocation
         }
       else
         {
-          guint64 v = g_ascii_strtoull (deploy_index_str, &endptr, 10);
-          if (endptr == deploy_index_str || *endptr != '\0')
+          gint64 v = g_ascii_strtoll (deploy_index_str, &endptr, 10);
+          if (endptr == deploy_index_str || *endptr != '\0' || v < 0)
             return glnx_throw (error, "Invalid index: %s", deploy_index_str);
           else if (errno == ERANGE || v > G_MAXINT)
             return glnx_throw (error, "Index too large: %s", deploy_index_str);
-          deploy_index = (gint64)v;
+          deploy_index = v;
         }
 
       if (!do_pinning (sysroot, deploy_index, error))
