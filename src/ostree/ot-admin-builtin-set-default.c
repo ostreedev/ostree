@@ -47,7 +47,17 @@ ot_admin_builtin_set_default (int argc, char **argv, OstreeCommandInvocation *in
   g_autoptr (GPtrArray) current_deployments = ostree_sysroot_get_deployments (sysroot);
 
   const char *deploy_index_str = argv[1];
-  int deploy_index = atoi (deploy_index_str);
+  int deploy_index;
+  {
+    char *endptr = NULL;
+    errno = 0;
+    gint64 v = g_ascii_strtoll (deploy_index_str, &endptr, 10);
+    if (endptr == deploy_index_str || *endptr != '\0' || v < 0)
+      return glnx_throw (error, "Invalid index: %s", deploy_index_str);
+    if (errno == ERANGE || v > G_MAXINT)
+      return glnx_throw (error, "Index too large: %s", deploy_index_str);
+    deploy_index = (int)v;
+  }
 
   g_autoptr (OstreeDeployment) target_deployment
       = ot_admin_get_indexed_deployment (sysroot, deploy_index, error);
