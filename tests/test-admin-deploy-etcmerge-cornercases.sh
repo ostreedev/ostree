@@ -146,4 +146,27 @@ rm ${newconfpath}
 
 tap_ok second
 
+# A symlink in the new deployment's /etc must not be traversed by the merge.
+# NetworkManager/ is unchanged between the booted /usr/etc and /etc, so only
+# nm.conf shows up in the diff and the directory itself is never recreated.
+cd ${test_tmpdir}
+rev=$(${CMD_PREFIX} ostree --repo=sysroot/ostree/repo rev-parse testos/buildmain/x86_64-runtime)
+etc=sysroot/ostree/deploy/testos/deploy/${rev}.0/etc
+echo "a modified config file" > ${etc}/NetworkManager/nm.conf
+mkdir -p escape-target
+echo "untouched" > escape-target/nm.conf
+# Seven levels up from <deployment>/etc is ${test_tmpdir}
+cd "${test_tmpdir}/osdata"
+rm -rf usr/etc/NetworkManager
+ln -s ../../../../../../../escape-target usr/etc/NetworkManager
+${CMD_PREFIX} ostree --repo=${test_tmpdir}/testos-repo commit -b testos/buildmain/x86_64-runtime -s "Replace a config directory with a symlink"
+cd ${test_tmpdir}
+if ${CMD_PREFIX} ostree admin upgrade --os=testos 2>err.txt; then
+    assert_not_reached "upgrade should have failed"
+fi
+assert_file_has_content err.txt "During /etc merge"
+assert_file_has_content escape-target/nm.conf "untouched"
+
+tap_ok third
+
 tap_end
