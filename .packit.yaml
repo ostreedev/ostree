@@ -24,10 +24,8 @@ jobs:
       - centos-stream-9-aarch64
       - centos-stream-10-x86_64
       - centos-stream-10-aarch64
-      - fedora-43-x86_64
-      - fedora-43-aarch64
-      - fedora-44-x86_64
-      - fedora-44-aarch64
+      - fedora-all-x86_64
+      - fedora-all-aarch64
 
   - job: tests
     trigger: pull_request
@@ -36,13 +34,34 @@ jobs:
       - centos-stream-9-aarch64
       - centos-stream-10-x86_64
       - centos-stream-10-aarch64
-      - fedora-43-x86_64
-      - fedora-43-aarch64
-      - fedora-44-x86_64
-      - fedora-44-aarch64
+      - fedora-all-x86_64
+      - fedora-all-aarch64
     tmt_plan: /tmt/plans/integration
     tf_extra_params:
       environments:
         - tmt:
             context:
               running_env: "packit"
+
+  - job: propose_downstream
+    trigger: release
+    dist_git_branches:
+      - fedora-all
+    files_to_sync:
+      - src: packaging/ostree.spec
+        dest: ostree.spec
+      - .packit.yaml
+
+  - job: koji_build
+    trigger: commit
+    dist_git_branches:
+      - fedora-all
+
+  - job: bodhi_update
+    trigger: commit
+    dist_git_branches:
+      # Fedora rawhide updates are created automatically
+      - fedora-branched
+    # Requiring 3 human identities to gate doesn't make sense when we have CI.
+    bodhi_extra_params:
+      stable_karma: 1
