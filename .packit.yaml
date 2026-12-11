@@ -5,19 +5,16 @@ downstream_package_name: ostree
 upstream_tag_template: v{version}
 
 actions:
-  # Download spec from Fedora dist-git early so Packit can find it
-  post-upstream-clone:
-    - bash -c "curl -LO https://src.fedoraproject.org/rpms/ostree/raw/rawhide/f/ostree.spec"
-  # Create source archive and patch the spec
+  # Create source archive and set the spec's Version to match it
   create-archive:
     - bash -c "ci/make-git-snapshot.sh"
-    - bash -c "ci/packit-fix-spec.sh ostree.spec"
+    - bash -c "ci/packit-fix-spec.sh packaging/ostree.spec"
     - bash -c "ls -1 libostree-*.tar.xz"
   fix-spec-file:
-    - bash -c "cat ostree.spec"
+    - bash -c "cat packaging/ostree.spec"
     - bash -c "ls -al"
 
-specfile_path: ostree.spec
+specfile_path: packaging/ostree.spec
 
 jobs:
   - job: copr_build
