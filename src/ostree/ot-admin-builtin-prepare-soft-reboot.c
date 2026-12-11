@@ -61,9 +61,12 @@ ot_admin_builtin_prepare_soft_reboot (int argc, char **argv, OstreeCommandInvoca
   {
     char *endptr = NULL;
     errno = 0;
-    deploy_index = (guint)g_ascii_strtoull (deploy_index_str, &endptr, 10);
-    if (*endptr != '\0')
+    guint64 v = g_ascii_strtoull (deploy_index_str, &endptr, 10);
+    if (endptr == deploy_index_str || *endptr != '\0')
       return glnx_throw (error, "Invalid index: %s", deploy_index_str);
+    if (errno == ERANGE || v > G_MAXINT)
+      return glnx_throw (error, "Index too large: %s", deploy_index_str);
+    deploy_index = (guint)v;
   }
 
   g_autoptr (OstreeDeployment) target_deployment

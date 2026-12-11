@@ -100,8 +100,8 @@ ${CMD_PREFIX} ostree admin pin -u 0
 assert_n_pinned 0
 echo "ok pin unpin"
 
-for p in medal 0medal '' 5000 9999999999999999999999999999999999999; do
-    if ${CMD_PREFIX} ostree admin pin ${p}; then
+for p in medal 0medal '' 5000 4294967296 9999999999999999999999999999999999999; do
+    if ${CMD_PREFIX} ostree admin pin "${p}"; then
         fatal "created invalid pin ${p}"
     fi
 done
