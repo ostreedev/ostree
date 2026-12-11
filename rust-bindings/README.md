@@ -30,6 +30,11 @@ On Fedora and CentOS:
 $ sudo dnf install ostree-libs ostree-devel
 ```
 
+On SLES and openSUSE:
+```ShellSession
+$ sudo zypper install libostree-1-1 libostree-devel
+```
+
 ### Installing
 To use the crate, add it to your `Cargo.toml`:
 
