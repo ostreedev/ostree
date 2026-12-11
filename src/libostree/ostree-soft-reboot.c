@@ -88,9 +88,6 @@ _ostree_prepare_soft_reboot (GError **error)
   if (!using_composefs)
     return glnx_throw (error, "failed to mount with composefs");
 
-  if (!otcore_mount_boot (sysroot_path, OTCORE_RUN_NEXTROOT, error))
-    return FALSE;
-
   if (!otcore_mount_etc (config, &metadata_builder, OTCORE_RUN_NEXTROOT, error))
     return FALSE;
 
@@ -119,6 +116,12 @@ _ostree_prepare_soft_reboot (GError **error)
       return glnx_throw_errno_prefix (error, "syscall(move_mount) of sysroot");
 
     g_debug ("initialized /sysroot");
+
+    /* After /sysroot, as on a normal boot: if /boot came first in mountinfo,
+     * sysroot.mount would load without the generator's drop-in.
+     */
+    if (!otcore_mount_boot (target_sysroot, OTCORE_RUN_NEXTROOT, error))
+      return FALSE;
   }
 
   /* This can be used by other things to signal ostree is in use */
