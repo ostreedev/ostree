@@ -6456,6 +6456,10 @@ _ostree_repo_try_lock_tmpdir (int tmpdir_dfd, const char *tmpdir_name, GLnxLockF
   return TRUE;
 }
 
+/* How many times _ostree_repo_allocate_tmpdir() retries when a directory it
+ * just created vanishes before it can open it. */
+#define MAX_TMPDIR_NOT_FOUND_RETRIES 100
+
 /* This allocates and locks a subdir of the repo tmp dir, using an existing
  * one with the same prefix if it is not in use already. */
 gboolean
@@ -6530,15 +6534,27 @@ _ostree_repo_allocate_tmpdir (int tmpdir_dfd, const char *tmpdir_prefix, GLnxTmp
     }
 
   const char *tmpdir_name_template = glnx_strjoina (tmpdir_prefix, "XXXXXX");
+  guint n_not_found = 0;
   while (!ret_tmpdir.initialized)
     {
       g_auto (GLnxTmpDir) new_tmpdir = {
         0,
       };
+      g_autoptr (GError) local_error = NULL;
       /* No existing tmpdir found, create a new */
       if (!glnx_mkdtempat (tmpdir_dfd, tmpdir_name_template, DEFAULT_DIRECTORY_MODE, &new_tmpdir,
-                           error))
-        return FALSE;
+                           &local_error))
+        {
+          /* glnx_mkdtempat() creates the directory and then opens it. In
+           * between, another process can pick it up in the reuse loop above,
+           * finish its transaction and delete it; then try a new one. A missing
+           * tmp dir also gives ENOENT, so bound the retries. */
+          if (g_error_matches (local_error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND)
+              && ++n_not_found < MAX_TMPDIR_NOT_FOUND_RETRIES)
+            continue;
+          g_propagate_error (error, g_steal_pointer (&local_error));
+          return FALSE;
+        }
 
       /* Note, at this point we can race with another process that picks up this
        * new directory. If that happens we need to retry, making a new directory. */

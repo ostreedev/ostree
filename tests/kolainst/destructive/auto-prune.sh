@@ -55,8 +55,17 @@ if test $((${total_blocks} * ${block_size})) -lt ${required_bootdata_size}; then
     # Make a new loopback-mounted /boot that's large enough
     bootimg=/var/tmp/boot.img
     truncate -s ${required_bootdata_size} ${bootimg}
-    # Be sure to mirror existing block size
-    mkfs.ext4 -b ${block_size} ${bootimg}
+    # Be sure to mirror existing block size. e2fsprogs 1.47.4 sizes the
+    # orphan file regardless of block size, but kernels without commit
+    # daa099ec5ce3 ("ext4: Fix maximum orphan file size check") reject one
+    # over 512 blocks, so with 1k blocks the mount fails with "Structure
+    # needs cleaning". Cap it (a bare number is in blocks) where mke2fs
+    # creates an orphan file at all; older mke2fs doesn't know the option.
+    mkfs_opts=
+    if grep -qw orphan_file /etc/mke2fs.conf; then
+        mkfs_opts="-E orphan_file_size=512"
+    fi
+    mkfs.ext4 -b ${block_size} ${mkfs_opts} ${bootimg}
     mount -o loop ${bootimg} /var/mnt
     # Copy existing boot data
     cp -a /boot/* /var/mnt

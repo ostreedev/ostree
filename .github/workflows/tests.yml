@@ -90,6 +90,8 @@ jobs:
     #
     # image: The Docker image to use.
     #
+    # runner: The GitHub runner to use, ubuntu-latest by default.
+    #
     # container-options: Additional Docker command line options.
     #
     # pre-checkout-setup: Commands to run before the git repo checkout.
@@ -142,6 +144,13 @@ jobs:
           # bit armv7
           - name: Debian Stable 32 bit
             image: i386/debian:stable-slim
+            # The ubuntu-26.04 image ships Docker 29.4.2, whose default
+            # seccomp profile denies socketcall(2). Debian's i386 glibc
+            # makes every socket call through it, so the container has no
+            # network at all, starting with DNS. Docker 29.4.3 allows it
+            # again; drop this once the image has it.
+            # https://github.com/actions/runner-images/issues/14790
+            runner: ubuntu-24.04
             # This is pretty nasty. The checkout action uses an x86_64
             # node binary in the container, so we need to provide an
             # x86_64 ld.so and libstdc++.
@@ -233,7 +242,7 @@ jobs:
               dnf -y install git shadow-utils util-linux
 
     name: ${{ matrix.name }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
     container:
       image: ${{ matrix.image }}
       # An empty string isn't valid, so a dummy --label option is always
