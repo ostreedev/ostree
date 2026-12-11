@@ -99,11 +99,45 @@ test_invalid_utf8_refs (void)
   g_clear_error (&error);
 }
 
+/* Test that an over-long ref name is rejected.  Refs are stored as file paths
+ * and ostree assembles those paths on the stack, so the length has to be bounded
+ * before the name is used.
+ */
+static void
+test_ref_length_limit (void)
+{
+  g_autoptr (GError) error = NULL;
+
+  /* Single-character fragments, so this matches the ref regexp at any length and
+   * only the length check can reject it. */
+  g_autoptr (GString) long_ref = g_string_new ("a");
+  while (long_ref->len < 64 * 1024)
+    g_string_append (long_ref, "/a");
+
+  g_assert_false (ostree_validate_rev (long_ref->str, &error));
+  g_assert_nonnull (error);
+  g_clear_error (&error);
+
+  g_autofree char *long_refspec = g_strconcat ("remote:", long_ref->str, NULL);
+  g_assert_false (ostree_parse_refspec (long_refspec, NULL, NULL, &error));
+  g_assert_nonnull (error);
+  g_clear_error (&error);
+
+  /* A ref of ordinary length is unaffected */
+  g_autoptr (GString) short_ref = g_string_new ("a");
+  while (short_ref->len < 200)
+    g_string_append (short_ref, "/a");
+
+  g_assert_true (ostree_validate_rev (short_ref->str, &error));
+  g_assert_no_error (error);
+}
+
 int
 main (int argc, char **argv)
 {
   g_test_init (&argc, &argv, NULL);
   g_test_add_func ("/validate/valid-utf8-refs", test_valid_utf8_refs);
   g_test_add_func ("/validate/invalid-utf8-refs", test_invalid_utf8_refs);
+  g_test_add_func ("/validate/ref-length-limit", test_ref_length_limit);
   return g_test_run ();
 }

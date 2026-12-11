@@ -144,6 +144,13 @@ ostree_validate_checksum_string (const char *sha256, GError **error)
 #define OSTREE_REF_REGEXP "(?:" OSTREE_REF_FRAGMENT_REGEXP "/)*" OSTREE_REF_FRAGMENT_REGEXP
 #define OSTREE_REMOTE_NAME_REGEXP OSTREE_REF_FRAGMENT_REGEXP
 
+/* Refs live as files below refs/, so a name that doesn't fit in a path can never
+ * be written or resolved; 4096 is PATH_MAX on Linux. Bounding the length here
+ * matters because ref names arriving in a remote summary are later copied onto
+ * the stack by the alloca()-based path building in ostree-repo-refs.c.
+ */
+#define OSTREE_MAX_REF_LENGTH 4096
+
 /**
  * ostree_parse_refspec:
  * @refspec: A "refspec" string
@@ -163,6 +170,11 @@ ostree_validate_checksum_string (const char *sha256, GError **error)
 gboolean
 ostree_parse_refspec (const char *refspec, char **out_remote, char **out_ref, GError **error)
 {
+  const gsize refspec_len = strlen (refspec);
+  if (refspec_len > OSTREE_MAX_REF_LENGTH)
+    return glnx_throw (error, "Refspec is %" G_GSIZE_FORMAT " bytes, exceeding maximum %u",
+                       refspec_len, (guint)OSTREE_MAX_REF_LENGTH);
+
   static GRegex *regex;
   static gsize regex_initialized;
   if (g_once_init_enter (&regex_initialized))
@@ -227,6 +239,11 @@ ostree_validate_rev (const char *rev, GError **error)
   g_autoptr (GMatchInfo) match = NULL;
 
   g_return_val_if_fail (rev != NULL, FALSE);
+
+  const gsize rev_len = strlen (rev);
+  if (rev_len > OSTREE_MAX_REF_LENGTH)
+    return glnx_throw (error, "Ref name is %" G_GSIZE_FORMAT " bytes, exceeding maximum %u",
+                       rev_len, (guint)OSTREE_MAX_REF_LENGTH);
 
   /* Validate the string is valid UTF-8 */
   if (!g_utf8_validate (rev, -1, NULL))
