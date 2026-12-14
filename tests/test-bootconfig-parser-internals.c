@@ -50,6 +50,23 @@ test_parse_tries_invalid (void)
 }
 
 static void
+test_clone_keeps_tries (void)
+{
+  OstreeBootconfigParser *parser = ostree_bootconfig_parser_new ();
+  parser->filename = g_strdup ("ostree-1+2-1.conf");
+  parser->tries_left = 2;
+  parser->tries_done = 1;
+
+  OstreeBootconfigParser *clone = ostree_bootconfig_parser_clone (parser);
+  g_assert_cmpstr (_ostree_bootconfig_parser_filename (clone), ==, "ostree-1+2-1.conf");
+  g_assert_cmpuint (ostree_bootconfig_parser_get_tries_left (clone), ==, 2);
+  g_assert_cmpuint (ostree_bootconfig_parser_get_tries_done (clone), ==, 1);
+
+  g_object_unref (clone);
+  g_object_unref (parser);
+}
+
+static void
 test_extra_keys_variant_empty (void)
 {
   /* A bootconfig with no x-prefixed keys should return NULL */
@@ -300,6 +317,7 @@ main (int argc, char *argv[])
   g_test_add_func ("/bootconfig-parser/write/rejects-newline", test_write_rejects_newline);
   g_test_add_func ("/bootconfig-parser/tries/valid", test_parse_tries_valid);
   g_test_add_func ("/bootconfig-parser/tries/invalid", test_parse_tries_invalid);
+  g_test_add_func ("/bootconfig-parser/clone/keeps-tries", test_clone_keeps_tries);
   g_test_add_func ("/bootconfig-parser/extra-keys/empty", test_extra_keys_variant_empty);
   g_test_add_func ("/bootconfig-parser/extra-keys/with-extension-keys",
                    test_extra_keys_variant_with_extension_keys);

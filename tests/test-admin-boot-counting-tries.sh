@@ -24,4 +24,19 @@ assert_streq "${entry}" ostree-1+3.conf
 
 tap_ok "deploy with boot counting"
 
+# Changing the kernel arguments must not change the boot counters;
+# +3 is written out as +3-0, as for any entry that is written again
+${CMD_PREFIX} ostree admin instutil set-kargs foo=bar
+assert_file_has_content sysroot/boot/loader/entries/ostree-1+3-0.conf 'options.*foo=bar'
+entry=$(ls sysroot/boot/loader/entries/)
+assert_streq "${entry}" ostree-1+3-0.conf
+
+# As the bootloader leaves it after one boot attempt
+mv sysroot/boot/loader/entries/ostree-1+3-0.conf sysroot/boot/loader/entries/ostree-1+2-1.conf
+${CMD_PREFIX} ostree admin instutil set-kargs foo=baz
+entry=$(ls sysroot/boot/loader/entries/)
+assert_streq "${entry}" ostree-1+2-1.conf
+
+tap_ok "set-kargs keeps boot counters"
+
 tap_end
