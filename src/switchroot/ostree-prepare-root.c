@@ -233,7 +233,6 @@ create_volatile_root_symlink (const char *root_mountpoint)
 int
 main (int argc, char *argv[])
 {
-  char srcpath[PATH_MAX];
   struct stat stbuf;
   g_autoptr (GError) error = NULL;
 
@@ -446,9 +445,9 @@ main (int argc, char *argv[])
     {
       /* Bind-mount /var (at stateroot path), and remount as writable. */
       if (mount ("../../var", "../../var", NULL, MS_BIND | MS_SILENT, NULL) < 0)
-        err (EXIT_FAILURE, "failed to prepare /var bind-mount at %s", srcpath);
+        err (EXIT_FAILURE, "failed to prepare /var bind-mount at ../../var");
       if (mount ("../../var", "../../var", NULL, MS_BIND | MS_REMOUNT | MS_SILENT, NULL) < 0)
-        err (EXIT_FAILURE, "failed to make writable /var bind-mount at %s", srcpath);
+        err (EXIT_FAILURE, "failed to make writable /var bind-mount at ../../var");
     }
 
     /* When running under systemd, /var will be handled by a 'var.mount' unit outside
