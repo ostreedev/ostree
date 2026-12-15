@@ -3789,14 +3789,15 @@ _ostree_sysroot_ensure_finalize_staged_service (GError **error)
   // The service which performs finalization
   const char *svc = "ostree-finalize-staged.service";
 
-  const char *const systemctl_argv[] = { "systemctl", "start", "--quiet", svc, NULL };
+  // Without --quiet, systemctl prints why a start fails, and the error carries that text.
+  const char *const systemctl_argv[] = { "systemctl", "start", svc, NULL };
   int estatus;
-  if (!g_spawn_sync (NULL, (char **)systemctl_argv, NULL,
-                     G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, NULL, NULL,
-                     &estatus, error))
+  g_autofree char *stderr_text = NULL;
+  if (!g_spawn_sync (NULL, (char **)systemctl_argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL,
+                     &stderr_text, &estatus, error))
     return FALSE;
   if (!g_spawn_check_exit_status (estatus, error))
-    return glnx_prefix_error (error, "Failed to start %s", svc);
+    return glnx_prefix_error (error, "Failed to start %s: %s", svc, g_strstrip (stderr_text));
 
   return TRUE;
 }
