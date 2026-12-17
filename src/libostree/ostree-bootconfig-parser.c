@@ -55,6 +55,8 @@ ostree_bootconfig_parser_clone (OstreeBootconfigParser *self)
     g_hash_table_replace (parser->options, g_strdup (k), g_strdup (v));
 
   parser->filename = g_strdup (self->filename);
+  parser->tries_left = self->tries_left;
+  parser->tries_done = self->tries_done;
   parser->overlay_initrds = g_strdupv (self->overlay_initrds);
 
   return parser;
