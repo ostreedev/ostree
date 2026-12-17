@@ -49,6 +49,15 @@ $ yum install yum-utils dnf-plugins-core && \
 yum-builddep ostree
 ```
 
+For SLES and openSUSE:
+
+```bash
+$ zypper install -t pattern devel_basis && \
+zypper source-install --build-deps-only libostree
+```
+
+`zypper source-install` needs the source repository to be enabled.
+
 For Debian based distros:
 
 ```bash
