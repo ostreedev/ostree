@@ -40,8 +40,16 @@ WORKDIR /src
 RUN dnf -y install /usr/bin/rpmbuild
 RUN <<EORUN
 set -xeuo pipefail
+mkdir -p /var/roothome
 git config --global --add safe.directory '*'
 git submodule update --init
+# The image's RPMs must satisfy versioned dependencies even in tagless clones.
+# Sort snapshots before the corresponding release and share the version with
+# both the source archive and the spec.
+year=$(sed -n 's/^m4_define(\[year_version\], \[\([0-9]\+\)\])$/\1/p' configure.ac)
+release=$(sed -n 's/^m4_define(\[release_version\], \[\([0-9]\+\)\])$/\1/p' configure.ac)
+rev=$(git rev-parse --short HEAD)
+export OSTREE_SNAPSHOT_VERSION="${year:?missing year_version}.${release:?missing release_version}~git${rev}"
 ci/make-git-snapshot.sh
 ci/packit-fix-spec.sh packaging/ostree.spec
 rpmbuild -bs --define "_sourcedir ${PWD}" --define "_specdir ${PWD}" --define "_builddir ${PWD}" --define "_srcrpmdir ${PWD}" --define "_rpmdir ${PWD}" --define "_buildrootdir ${PWD}/.build" packaging/ostree.spec
@@ -80,13 +88,19 @@ RUN ls /tmp/rpms/ && \
     dnf -y install --allowerasing $(ls /tmp/rpms/ostree-*.rpm | grep -v -e devel -e debug) && \
     rm -rf /tmp/rpms
 
-# The default final container, with also a regenerated
-# initramfs in case ostree-prepare-root changed.
-FROM rootfs
-COPY --from=integration-build /usr/bin/ostree-bootc-integration-tests /usr/bin/ostree-bootc-integration-tests
+FROM rootfs as vm
 COPY hack /hack
 RUN cd /hack && ./provision-derived.sh cloudinit
+
+FROM vm as flatpak
+# flatpak-tests runs msgfmt but does not require gettext.
+RUN dnf -y install --exclude='ostree*' flatpak flatpak-tests gnome-desktop-testing dbus-daemon gettext && dnf clean all && \
+    useradd -M flatpak-test
+
+# The default final container, with also a regenerated
+# initramfs in case ostree-prepare-root changed.
+FROM vm
+COPY --from=integration-build /usr/bin/ostree-bootc-integration-tests /usr/bin/ostree-bootc-integration-tests
 # https://docs.fedoraproject.org/en-US/bootc/initramfs/#_regenerating_the_initrd
 # since we have ostree-prepare-root there
 RUN set -x; kver=$(cd /usr/lib/modules && echo *); dracut -vf /usr/lib/modules/$kver/initramfs.img $kver
-

@@ -1,0 +1,6 @@
+summary: Exercise libostree with Fedora's Flatpak tests
+discover:
+  how: fmf
+  test: /tmt/tests/flatpak
+execute:
+  how: tmt

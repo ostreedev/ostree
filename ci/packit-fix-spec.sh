@@ -7,5 +7,5 @@ set -xeuo pipefail
 
 spec="${1:-packaging/ostree.spec}"
 
-version=$(git describe --always --tags --match 'v2???.*' | sed -e 's,-,\.,g' -e 's,^v,,')
+version=${OSTREE_SNAPSHOT_VERSION:-$(git describe --always --tags --match 'v2???.*' | sed -e 's,-,\.,g' -e 's,^v,,')}
 sed -i "s,^Version:.*,Version: ${version}," "$spec"
