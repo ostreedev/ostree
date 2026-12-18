@@ -93,6 +93,9 @@ case "${AUTOPKGTEST_REBOOT_MARK:-}" in
   # After soft reboot, verify we're running the new deployment
   echo "Verifying post-soft-reboot state..."
   assert_soft_reboot_count 2
+  # The generator's drop-in must apply in the new root too,
+  # or the next soft-reboot unmounts /sysroot
+  assert_streq "$(systemctl show -P DefaultDependencies sysroot.mount)" no
   
   expected_commit=$(ostree rev-parse soft-reboot-test)
   
