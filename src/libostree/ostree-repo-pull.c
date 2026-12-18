@@ -2503,6 +2503,7 @@ scratch_delta_is_cheaper (OtPullData *pull_data, const char *to_revision,
           = g_variant_lookup_value (metadata, deltapart_path, G_VARIANT_TYPE ("(yay)"));
       if (inline_part == NULL)
         delta_cost += maybe_swap_endian_u64 (delta_byteswap, size);
+      g_assert (n_checksums > 0);
       objects_cost += maybe_swap_endian_u64 (delta_byteswap, usize) * n_uncached / n_checksums
                       + (guint64)n_uncached * SCRATCH_DELTA_REQUEST_COST;
     }
