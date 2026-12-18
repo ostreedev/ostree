@@ -2432,9 +2432,9 @@ localcache_has_object (OtPullData *pull_data, OstreeObjectType objtype, const ch
                        gboolean *out_have_object, GCancellable *cancellable, GError **error)
 {
   *out_have_object = FALSE;
-  for (guint i = 0;
-       pull_data->localcache_repos && i < pull_data->localcache_repos->len && !*out_have_object;
-       i++)
+  if (pull_data->localcache_repos == NULL)
+    return TRUE;
+  for (guint i = 0; i < pull_data->localcache_repos->len && !*out_have_object; i++)
     {
       if (!ostree_repo_has_object (pull_data->localcache_repos->pdata[i], objtype, checksum,
                                    out_have_object, cancellable, error))
