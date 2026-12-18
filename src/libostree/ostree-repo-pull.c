@@ -2428,6 +2428,22 @@ set_required_deltas_error (GError **error, const char *from_revision, const char
 }
 
 static gboolean
+localcache_has_object (OtPullData *pull_data, OstreeObjectType objtype, const char *checksum,
+                       gboolean *out_have_object, GCancellable *cancellable, GError **error)
+{
+  *out_have_object = FALSE;
+  for (guint i = 0;
+       pull_data->localcache_repos && i < pull_data->localcache_repos->len && !*out_have_object;
+       i++)
+    {
+      if (!ostree_repo_has_object (pull_data->localcache_repos->pdata[i], objtype, checksum,
+                                   out_have_object, cancellable, error))
+        return FALSE;
+    }
+  return TRUE;
+}
+
+static gboolean
 scratch_delta_is_cheaper (OtPullData *pull_data, const char *to_revision,
                           GVariant *delta_superblock, gboolean *out_cheaper,
                           GCancellable *cancellable, GError **error)
@@ -2435,6 +2451,7 @@ scratch_delta_is_cheaper (OtPullData *pull_data, const char *to_revision,
   gboolean delta_byteswap = _ostree_delta_needs_byteswap (delta_superblock);
   g_autoptr (GVariant) metadata = g_variant_get_child_value (delta_superblock, 0);
   g_autoptr (GVariant) headers = g_variant_get_child_value (delta_superblock, 6);
+  g_autoptr (GVariant) fallbacks = g_variant_get_child_value (delta_superblock, 7);
   guint64 delta_cost = 0;
   guint64 objects_cost = 0;
 
@@ -2469,15 +2486,10 @@ scratch_delta_is_cheaper (OtPullData *pull_data, const char *to_revision,
             continue;
 
           n_missing++;
-          gboolean cached = FALSE;
-          for (guint k = 0;
-               pull_data->localcache_repos && k < pull_data->localcache_repos->len && !cached; k++)
-            {
-              if (!ostree_repo_has_object (pull_data->localcache_repos->pdata[k],
-                                           (OstreeObjectType)entry[0], checksum, &cached,
-                                           cancellable, error))
-                return FALSE;
-            }
+          gboolean cached;
+          if (!localcache_has_object (pull_data, (OstreeObjectType)entry[0], checksum, &cached,
+                                      cancellable, error))
+            return FALSE;
           if (!cached)
             n_uncached++;
         }
@@ -2493,6 +2505,32 @@ scratch_delta_is_cheaper (OtPullData *pull_data, const char *to_revision,
         delta_cost += maybe_swap_endian_u64 (delta_byteswap, size);
       objects_cost += maybe_swap_endian_u64 (delta_byteswap, usize) * n_uncached / n_checksums
                       + (guint64)n_uncached * SCRATCH_DELTA_REQUEST_COST;
+    }
+
+  n = g_variant_n_children (fallbacks);
+  for (guint i = 0; i < n; i++)
+    {
+      guint8 objtype;
+      g_autoptr (GVariant) csum_v = NULL;
+      guint64 size;
+      g_variant_get_child (fallbacks, i, "(y@aytt)", &objtype, &csum_v, &size, NULL);
+
+      if (!ostree_validate_structureof_objtype (objtype, error))
+        return FALSE;
+      if (!ostree_validate_structureof_csum_v (csum_v, error))
+        return FALSE;
+      g_autofree char *checksum = ostree_checksum_from_bytes_v (csum_v);
+
+      gboolean have_object, cached;
+      if (!ostree_repo_has_object (pull_data->repo, objtype, checksum, &have_object, cancellable,
+                                   error))
+        return FALSE;
+      if (have_object)
+        continue;
+      if (!localcache_has_object (pull_data, objtype, checksum, &cached, cancellable, error))
+        return FALSE;
+      if (cached)
+        delta_cost += maybe_swap_endian_u64 (delta_byteswap, size) + SCRATCH_DELTA_REQUEST_COST;
     }
 
   g_debug ("scratch delta costs %" G_GUINT64_FORMAT ", object pull %" G_GUINT64_FORMAT, delta_cost,
