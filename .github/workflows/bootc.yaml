@@ -72,3 +72,24 @@ jobs:
         with:
           name: tmt-log-PR-${{ github.event.number }}-${{ matrix.stream }}
           path: /var/tmp/tmt
+
+  flatpak:
+    runs-on: ubuntu-26.04
+    continue-on-error: true
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: bootc-dev/actions/bootc-ubuntu-setup@main
+        with:
+          libvirt: true
+      - name: Install tmt
+        run: pip install --user "tmt[provision-virtual]"
+      - run: just test-flatpak
+      - name: Archive tmt and Flatpak test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flatpak-logs
+          path: /var/tmp/tmt
