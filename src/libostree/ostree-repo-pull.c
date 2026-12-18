@@ -2447,6 +2447,7 @@ scratch_delta_is_cheaper (OtPullData *pull_data, const char *to_revision,
         return FALSE;
 
       guint n_missing = 0;
+      guint n_uncached = 0;
       for (guint j = 0; j < n_checksums; j++)
         {
           const guint8 *entry = checksums + j * OSTREE_STATIC_DELTA_OBJTYPE_CSUM_LEN;
@@ -2459,8 +2460,21 @@ scratch_delta_is_cheaper (OtPullData *pull_data, const char *to_revision,
           if (!ostree_repo_has_object (pull_data->repo, (OstreeObjectType)entry[0], checksum,
                                        &have_object, cancellable, error))
             return FALSE;
-          if (!have_object)
-            n_missing++;
+          if (have_object)
+            continue;
+
+          n_missing++;
+          gboolean cached = FALSE;
+          for (guint k = 0;
+               pull_data->localcache_repos && k < pull_data->localcache_repos->len && !cached; k++)
+            {
+              if (!ostree_repo_has_object (pull_data->localcache_repos->pdata[k],
+                                           (OstreeObjectType)entry[0], checksum, &cached,
+                                           cancellable, error))
+                return FALSE;
+            }
+          if (!cached)
+            n_uncached++;
         }
 
       if (n_missing == 0)
@@ -2472,8 +2486,8 @@ scratch_delta_is_cheaper (OtPullData *pull_data, const char *to_revision,
           = g_variant_lookup_value (metadata, deltapart_path, G_VARIANT_TYPE ("(yay)"));
       if (inline_part == NULL)
         delta_cost += maybe_swap_endian_u64 (delta_byteswap, size);
-      objects_cost += maybe_swap_endian_u64 (delta_byteswap, usize) * n_missing / n_checksums
-                      + (guint64)n_missing * SCRATCH_DELTA_REQUEST_COST;
+      objects_cost += maybe_swap_endian_u64 (delta_byteswap, usize) * n_uncached / n_checksums
+                      + (guint64)n_uncached * SCRATCH_DELTA_REQUEST_COST;
     }
 
   g_debug ("scratch delta costs %" G_GUINT64_FORMAT ", object pull %" G_GUINT64_FORMAT, delta_cost,
