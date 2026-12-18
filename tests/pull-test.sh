@@ -653,6 +653,18 @@ ${CMD_PREFIX} ostree --repo=repo-cache pull-local ostree-srv/gnomerepo scratch
 ${CMD_PREFIX} ostree --repo=repo pull -L repo-cache origin scratch > pullstats.txt
 assert_file_has_content pullstats.txt ' 0 content objects fetched'
 
+mkdir -p scratch-files/sub
+echo "small file" > scratch-files/sub/small
+for i in $(seq 200); do
+    head -c 1024 /dev/urandom > scratch-files/file${i}
+done
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo commit ${COMMIT_ARGS} -b scratch --tree=dir=scratch-files
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo static-delta generate --empty scratch
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo summary -u
+${CMD_PREFIX} ostree --repo=repo pull --subpath=/sub origin scratch > pullstats.txt
+assert_not_file_has_content pullstats.txt 'delta parts'
+assert_file_has_content pullstats.txt ' 1 content objects fetched'
+
 echo "ok scratch delta used only when cheaper than an object pull"
 
 cd ${test_tmpdir}

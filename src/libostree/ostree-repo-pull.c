@@ -3418,8 +3418,12 @@ initiate_delta_request (OtPullData *pull_data, const OstreeCollectionRef *ref,
                                                    ref, FALSE);
       break;
     case DELTA_SEARCH_RESULT_SCRATCH:
-      enqueue_one_static_delta_superblock_request (pull_data, NULL, to_revision, ref,
-                                                   delta_from_revision != NULL);
+      if (delta_from_revision != NULL && pull_data->dirs != NULL)
+        queue_scan_one_metadata_object (pull_data, to_revision, OSTREE_OBJECT_TYPE_COMMIT, NULL, 0,
+                                        ref);
+      else
+        enqueue_one_static_delta_superblock_request (pull_data, NULL, to_revision, ref,
+                                                     delta_from_revision != NULL);
       break;
     case DELTA_SEARCH_RESULT_UNCHANGED:
       {
