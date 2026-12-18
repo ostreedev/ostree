@@ -1993,7 +1993,6 @@ process_one_static_delta_fallback (OtPullData *pull_data, gboolean delta_byteswa
 
   pull_data->n_total_delta_fallbacks += 1;
   pull_data->total_deltapart_size += compressed_size;
-  pull_data->total_deltapart_usize += uncompressed_size;
 
   OstreeObjectType objtype = (OstreeObjectType)objtype_y;
   g_autofree char *checksum = ostree_checksum_from_bytes_v (csum_v);
@@ -2004,6 +2003,8 @@ process_one_static_delta_fallback (OtPullData *pull_data, gboolean delta_byteswa
 
   if (is_stored)
     pull_data->fetched_deltapart_size += compressed_size;
+  else
+    pull_data->total_deltapart_usize += uncompressed_size;
 
   if (pull_data->dry_run)
     return TRUE; /* Note early return */
@@ -2185,7 +2186,6 @@ process_one_static_delta (OtPullData *pull_data, const char *from_revision, cons
         return FALSE;
 
       pull_data->total_deltapart_size += size;
-      pull_data->total_deltapart_usize += usize;
 
       if (have_all)
         {
@@ -2195,6 +2195,8 @@ process_one_static_delta (OtPullData *pull_data, const char *from_revision, cons
           pull_data->n_fetched_deltaparts++;
           continue;
         }
+
+      pull_data->total_deltapart_usize += usize;
 
       g_autofree char *deltapart_path
           = _ostree_get_relative_static_delta_part_path (from_revision, to_revision, i);
