@@ -633,6 +633,18 @@ ${CMD_PREFIX} ostree --repo=repo-cache pull-local ostree-srv/gnomerepo scratch
 ${CMD_PREFIX} ostree --repo=repo pull -L repo-cache origin scratch > pullstats.txt
 assert_file_has_content pullstats.txt ' 0 content objects fetched'
 
+for i in $(seq 200); do
+    head -c 1024 /dev/urandom > scratch-files/file${i}
+done
+scratch_rev=$(${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo commit ${COMMIT_ARGS} -b scratch --timestamp="October 25 1985" --tree=dir=scratch-files)
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo static-delta generate --empty scratch
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo summary -u
+${CMD_PREFIX} ostree --repo=repo pull --commit-metadata-only origin ${scratch_rev}
+if ${CMD_PREFIX} ostree --repo=repo pull -T origin scratch 2>err.txt; then
+    assert_not_reached "pull -T of an older partial commit unexpectedly succeeded"
+fi
+assert_file_has_content err.txt 'chronologically older'
+
 echo "ok scratch delta used only when cheaper than an object pull"
 
 cd ${test_tmpdir}

@@ -2150,6 +2150,9 @@ process_one_static_delta (OtPullData *pull_data, const char *from_revision, cons
                                             fetch_data);
           pull_data->n_outstanding_metadata_write_requests++;
         }
+      else
+        queue_scan_one_metadata_object (pull_data, to_checksum, OSTREE_OBJECT_TYPE_COMMIT, NULL, 0,
+                                        ref);
     }
 
   n = g_variant_n_children (headers);
