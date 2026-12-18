@@ -16,7 +16,13 @@ concurrency:
 
 jobs:
   unit-tests:
-    runs-on: ubuntu-24.04
+    # On ubuntu-24.04, bootc-ubuntu-setup installs podman 5.4.1 and buildah
+    # 1.39.3 from plucky, built with go1.24.1. That Go crashes when a thread
+    # that called LockOSThread exits on kernels with vDSO getrandom
+    # (https://github.com/golang/go/issues/73141, fixed in go1.24.3), which
+    # kills `podman build` with SIGSEGV (exit 139, no error message) as a RUN
+    # step starts. ubuntu-26.04 ships podman built with go1.25.
+    runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
@@ -39,7 +45,8 @@ jobs:
           path: target/unittest
 
   integration:
-    runs-on: ubuntu-24.04
+    # See unit-tests for why not ubuntu-24.04.
+    runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
