@@ -348,6 +348,46 @@ copy_dir_recurse (int src_parent_dfd, int dest_parent_dfd, const char *name,
   return TRUE;
 }
 
+/* Open the directory @path (relative to @dfd), resolving every path component
+ * with O_NOFOLLOW.  The new deployment's /etc is checked out from the commit,
+ * so a symlink in it must not be traversed: it would send the rest of the
+ * configuration merge to a path outside of the deployment.  If a component
+ * does not exist, @out_dfd is set to -1 and %TRUE is returned.
+ */
+static gboolean
+open_etc_subdir_nofollow (int dfd, const char *path, int *out_dfd, GError **error)
+{
+  glnx_autofd int cur_dfd = -1;
+  if (!glnx_opendirat (dfd, ".", TRUE, &cur_dfd, error))
+    return FALSE;
+
+  g_auto (GStrv) components = g_strsplit (path, "/", -1);
+  for (char **iter = components; *iter != NULL; iter++)
+    {
+      const char *component = *iter;
+      if (!*component || strcmp (component, ".") == 0)
+        continue;
+
+      glnx_autofd int child_dfd = glnx_opendirat_with_errno (cur_dfd, component, FALSE);
+      if (child_dfd < 0)
+        {
+          if (errno == ENOENT)
+            {
+              *out_dfd = -1;
+              return TRUE;
+            }
+          /* A symlink gives ELOOP here, a non-directory ENOTDIR */
+          return glnx_throw_errno_prefix (error, "Opening %s in new /etc", path);
+        }
+
+      glnx_close_fd (&cur_dfd);
+      cur_dfd = g_steal_fd (&child_dfd);
+    }
+
+  *out_dfd = g_steal_fd (&cur_dfd);
+  return TRUE;
+}
+
 /* If a chain of directories is added, this function will ensure
  * they're created.
  */
@@ -365,39 +405,31 @@ ensure_directory_from_template (int orig_etc_fd, int modified_etc_fd, int new_et
   if (!glnx_opendirat (modified_etc_fd, path, TRUE, &src_dfd, error))
     return FALSE;
 
-  /* Create with mode 0700, we'll fchmod/fchown later */
-again:
-  if (mkdirat (new_etc_fd, path, 0700) != 0)
+  g_autofree char *parent_path = g_path_get_dirname (path);
+  g_autofree char *name = g_path_get_basename (path);
+  glnx_autofd int parent_dfd = -1;
+  if (strcmp (parent_path, ".") == 0)
     {
-      if (errno == EEXIST)
-        {
-          /* Fall through */
-        }
-      else if (errno == ENOENT)
-        {
-          g_autofree char *parent_path = g_path_get_dirname (path);
-
-          if (strcmp (parent_path, ".") != 0)
-            {
-              if (!ensure_directory_from_template (orig_etc_fd, modified_etc_fd, new_etc_fd,
-                                                   parent_path, NULL, flags, cancellable, error))
-                return FALSE;
-
-              /* Loop */
-              goto again;
-            }
-          else
-            {
-              /* Fall through...shouldn't happen, but we'll propagate
-               * an error from open. */
-            }
-        }
-      else
-        return glnx_throw_errno_prefix (error, "mkdirat");
+      if (!glnx_opendirat (new_etc_fd, ".", TRUE, &parent_dfd, error))
+        return FALSE;
+    }
+  else
+    {
+      if (!open_etc_subdir_nofollow (new_etc_fd, parent_path, &parent_dfd, error))
+        return FALSE;
+      /* A missing parent is created from its own template first */
+      if (parent_dfd == -1
+          && !ensure_directory_from_template (orig_etc_fd, modified_etc_fd, new_etc_fd, parent_path,
+                                              &parent_dfd, flags, cancellable, error))
+        return FALSE;
     }
 
-  if (!glnx_opendirat (new_etc_fd, path, TRUE, &target_dfd, error))
-    return FALSE;
+  /* Create with mode 0700, we'll fchmod/fchown later */
+  if (mkdirat (parent_dfd, name, 0700) != 0 && errno != EEXIST)
+    return glnx_throw_errno_prefix (error, "mkdirat");
+
+  if (!glnx_opendirat (parent_dfd, name, FALSE, &target_dfd, error))
+    return glnx_prefix_error (error, "Opening %s in new /etc", path);
 
   if (!dirfd_copy_attributes_and_xattrs (modified_etc_fd, path, src_dfd, target_dfd,
                                          sysroot_flags_to_copy_flags (0, flags), cancellable,
@@ -574,7 +606,16 @@ merge_configuration_from (OstreeSysroot *sysroot, OstreeDeployment *merge_deploy
       path = g_file_get_relative_path (orig_etc, file);
       g_assert (path);
 
-      if (!glnx_shutil_rm_rf_at (new_etc_fd, path, cancellable, error))
+      g_autofree char *parent_path = g_path_get_dirname (path);
+      g_autofree char *name = g_path_get_basename (path);
+      glnx_autofd int parent_dfd = -1;
+      if (!open_etc_subdir_nofollow (new_etc_fd, parent_path, &parent_dfd, error))
+        return FALSE;
+      /* Nothing to remove */
+      if (parent_dfd == -1)
+        continue;
+
+      if (!glnx_shutil_rm_rf_at (parent_dfd, name, cancellable, error))
         return FALSE;
     }
 
