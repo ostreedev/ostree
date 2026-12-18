@@ -65,6 +65,7 @@
 #define OPT_LOWSPEEDTIME_DEFAULT 30
 #define OPT_RETRYALL_DEFAULT TRUE
 #define OPT_OSTREE_MAX_OUTSTANDING_FETCHER_REQUESTS_DEFAULT 8
+#define SCRATCH_DELTA_REQUEST_COST (32 * 1024)
 
 typedef struct
 {
@@ -111,6 +112,7 @@ typedef struct
   char *to_revision;
   OstreeCollectionRef *requested_ref; /* (nullable) */
   guint n_retries_remaining;
+  gboolean compare_with_objects;
 } FetchDeltaSuperData;
 
 typedef struct
@@ -1991,7 +1993,6 @@ process_one_static_delta_fallback (OtPullData *pull_data, gboolean delta_byteswa
 
   pull_data->n_total_delta_fallbacks += 1;
   pull_data->total_deltapart_size += compressed_size;
-  pull_data->total_deltapart_usize += uncompressed_size;
 
   OstreeObjectType objtype = (OstreeObjectType)objtype_y;
   g_autofree char *checksum = ostree_checksum_from_bytes_v (csum_v);
@@ -2002,6 +2003,8 @@ process_one_static_delta_fallback (OtPullData *pull_data, gboolean delta_byteswa
 
   if (is_stored)
     pull_data->fetched_deltapart_size += compressed_size;
+  else
+    pull_data->total_deltapart_usize += uncompressed_size;
 
   if (pull_data->dry_run)
     return TRUE; /* Note early return */
@@ -2148,6 +2151,9 @@ process_one_static_delta (OtPullData *pull_data, const char *from_revision, cons
                                             fetch_data);
           pull_data->n_outstanding_metadata_write_requests++;
         }
+      else
+        queue_scan_one_metadata_object (pull_data, to_checksum, OSTREE_OBJECT_TYPE_COMMIT, NULL, 0,
+                                        ref);
     }
 
   n = g_variant_n_children (headers);
@@ -2180,7 +2186,6 @@ process_one_static_delta (OtPullData *pull_data, const char *from_revision, cons
         return FALSE;
 
       pull_data->total_deltapart_size += size;
-      pull_data->total_deltapart_usize += usize;
 
       if (have_all)
         {
@@ -2190,6 +2195,8 @@ process_one_static_delta (OtPullData *pull_data, const char *from_revision, cons
           pull_data->n_fetched_deltaparts++;
           continue;
         }
+
+      pull_data->total_deltapart_usize += usize;
 
       g_autofree char *deltapart_path
           = _ostree_get_relative_static_delta_part_path (from_revision, to_revision, i);
@@ -2420,6 +2427,119 @@ set_required_deltas_error (GError **error, const char *from_revision, const char
                "Static deltas required, but none found for %s to %s", from_revision, to_revision);
 }
 
+static gboolean
+localcache_has_object (OtPullData *pull_data, OstreeObjectType objtype, const char *checksum,
+                       gboolean *out_have_object, GCancellable *cancellable, GError **error)
+{
+  *out_have_object = FALSE;
+  if (pull_data->localcache_repos == NULL)
+    return TRUE;
+  for (guint i = 0; i < pull_data->localcache_repos->len && !*out_have_object; i++)
+    {
+      if (!ostree_repo_has_object (pull_data->localcache_repos->pdata[i], objtype, checksum,
+                                   out_have_object, cancellable, error))
+        return FALSE;
+    }
+  return TRUE;
+}
+
+static gboolean
+scratch_delta_is_cheaper (OtPullData *pull_data, const char *to_revision,
+                          GVariant *delta_superblock, gboolean *out_cheaper,
+                          GCancellable *cancellable, GError **error)
+{
+  gboolean delta_byteswap = _ostree_delta_needs_byteswap (delta_superblock);
+  g_autoptr (GVariant) metadata = g_variant_get_child_value (delta_superblock, 0);
+  g_autoptr (GVariant) headers = g_variant_get_child_value (delta_superblock, 6);
+  g_autoptr (GVariant) fallbacks = g_variant_get_child_value (delta_superblock, 7);
+  guint64 delta_cost = 0;
+  guint64 objects_cost = 0;
+
+  guint n = g_variant_n_children (headers);
+  for (guint i = 0; i < n; i++)
+    {
+      g_autoptr (GVariant) header = g_variant_get_child_value (headers, i);
+      g_autoptr (GVariant) objects = NULL;
+      guint64 size, usize;
+      g_variant_get (header, "(u@aytt@ay)", NULL, NULL, &size, &usize, &objects);
+
+      guint8 *checksums;
+      guint n_checksums;
+      if (!_ostree_static_delta_parse_checksum_array (objects, &checksums, &n_checksums, error))
+        return FALSE;
+
+      guint n_missing = 0;
+      guint n_uncached = 0;
+      for (guint j = 0; j < n_checksums; j++)
+        {
+          const guint8 *entry = checksums + j * OSTREE_STATIC_DELTA_OBJTYPE_CSUM_LEN;
+          char checksum[OSTREE_SHA256_STRING_LEN + 1];
+          gboolean have_object;
+
+          if (!ostree_validate_structureof_objtype (entry[0], error))
+            return FALSE;
+          ostree_checksum_inplace_from_bytes (entry + 1, checksum);
+          if (!ostree_repo_has_object (pull_data->repo, (OstreeObjectType)entry[0], checksum,
+                                       &have_object, cancellable, error))
+            return FALSE;
+          if (have_object)
+            continue;
+
+          n_missing++;
+          gboolean cached;
+          if (!localcache_has_object (pull_data, (OstreeObjectType)entry[0], checksum, &cached,
+                                      cancellable, error))
+            return FALSE;
+          if (!cached)
+            n_uncached++;
+        }
+
+      if (n_missing == 0)
+        continue;
+
+      g_autofree char *deltapart_path
+          = _ostree_get_relative_static_delta_part_path (NULL, to_revision, i);
+      g_autoptr (GVariant) inline_part
+          = g_variant_lookup_value (metadata, deltapart_path, G_VARIANT_TYPE ("(yay)"));
+      if (inline_part == NULL)
+        delta_cost += maybe_swap_endian_u64 (delta_byteswap, size);
+      g_assert (n_checksums > 0);
+      objects_cost += maybe_swap_endian_u64 (delta_byteswap, usize) * n_uncached / n_checksums
+                      + (guint64)n_uncached * SCRATCH_DELTA_REQUEST_COST;
+    }
+
+  n = g_variant_n_children (fallbacks);
+  for (guint i = 0; i < n; i++)
+    {
+      guint8 objtype;
+      g_autoptr (GVariant) csum_v = NULL;
+      guint64 size;
+      g_variant_get_child (fallbacks, i, "(y@aytt)", &objtype, &csum_v, &size, NULL);
+
+      if (!ostree_validate_structureof_objtype (objtype, error))
+        return FALSE;
+      if (!ostree_validate_structureof_csum_v (csum_v, error))
+        return FALSE;
+      g_autofree char *checksum = ostree_checksum_from_bytes_v (csum_v);
+
+      gboolean have_object, cached;
+      if (!ostree_repo_has_object (pull_data->repo, objtype, checksum, &have_object, cancellable,
+                                   error))
+        return FALSE;
+      if (have_object)
+        continue;
+      if (!localcache_has_object (pull_data, objtype, checksum, &cached, cancellable, error))
+        return FALSE;
+      if (cached)
+        delta_cost += maybe_swap_endian_u64 (delta_byteswap, size) + SCRATCH_DELTA_REQUEST_COST;
+    }
+
+  g_debug ("scratch delta costs %" G_GUINT64_FORMAT ", object pull %" G_GUINT64_FORMAT, delta_cost,
+           objects_cost);
+  *out_cheaper = delta_cost <= objects_cost;
+  return TRUE;
+}
+
 static void
 on_superblock_fetched (GObject *src, GAsyncResult *res, gpointer data)
 
@@ -2485,10 +2605,22 @@ on_superblock_fetched (GObject *src, GAsyncResult *res, gpointer data)
       delta_superblock = g_variant_ref_sink (g_variant_new_from_bytes (
           (GVariantType *)OSTREE_STATIC_DELTA_SUPERBLOCK_FORMAT, delta_superblock_data, FALSE));
 
-      g_hash_table_add (pull_data->static_delta_targets, g_strdup (to_revision));
-      if (!process_one_static_delta (pull_data, from_revision, to_revision, delta_superblock,
-                                     fetch_data->requested_ref, pull_data->cancellable, error))
+      gboolean use_delta = TRUE;
+      if (fetch_data->compare_with_objects
+          && !scratch_delta_is_cheaper (pull_data, to_revision, delta_superblock, &use_delta,
+                                        pull_data->cancellable, error))
         goto out;
+
+      if (use_delta)
+        {
+          g_hash_table_add (pull_data->static_delta_targets, g_strdup (to_revision));
+          if (!process_one_static_delta (pull_data, from_revision, to_revision, delta_superblock,
+                                         fetch_data->requested_ref, pull_data->cancellable, error))
+            goto out;
+        }
+      else
+        queue_scan_one_metadata_object (pull_data, to_revision, OSTREE_OBJECT_TYPE_COMMIT, NULL, 0,
+                                        fetch_data->requested_ref);
     }
 
 out:
@@ -2541,13 +2673,15 @@ enqueue_one_static_delta_superblock_request_s (OtPullData *pull_data,
 static void
 enqueue_one_static_delta_superblock_request (OtPullData *pull_data, const char *from_revision,
                                              const char *to_revision,
-                                             const OstreeCollectionRef *ref)
+                                             const OstreeCollectionRef *ref,
+                                             gboolean compare_with_objects)
 {
   FetchDeltaSuperData *fdata = g_new0 (FetchDeltaSuperData, 1);
   fdata->pull_data = pull_data;
   fdata->from_revision = g_strdup (from_revision);
   fdata->to_revision = g_strdup (to_revision);
   fdata->requested_ref = (ref != NULL) ? ostree_collection_ref_dup (ref) : NULL;
+  fdata->compare_with_objects = compare_with_objects;
   fdata->n_retries_remaining = pull_data->n_network_retries;
 
   enqueue_one_static_delta_superblock_request_s (pull_data, g_steal_pointer (&fdata));
@@ -3282,20 +3416,15 @@ initiate_delta_request (OtPullData *pull_data, const OstreeCollectionRef *ref,
       break;
     case DELTA_SEARCH_RESULT_FROM:
       enqueue_one_static_delta_superblock_request (pull_data, deltares.from_revision, to_revision,
-                                                   ref);
+                                                   ref, FALSE);
       break;
     case DELTA_SEARCH_RESULT_SCRATCH:
-      {
-        /* If a from-scratch delta is available, we don’t want to use it if
-         * the ref already exists locally, since we are likely only a few
-         * commits out of date; so doing an object pull is likely more
-         * bandwidth efficient. */
-        if (delta_from_revision != NULL)
-          queue_scan_one_metadata_object (pull_data, to_revision, OSTREE_OBJECT_TYPE_COMMIT, NULL,
-                                          0, ref);
-        else
-          enqueue_one_static_delta_superblock_request (pull_data, NULL, to_revision, ref);
-      }
+      if (delta_from_revision != NULL && pull_data->dirs != NULL)
+        queue_scan_one_metadata_object (pull_data, to_revision, OSTREE_OBJECT_TYPE_COMMIT, NULL, 0,
+                                        ref);
+      else
+        enqueue_one_static_delta_superblock_request (pull_data, NULL, to_revision, ref,
+                                                     delta_from_revision != NULL);
       break;
     case DELTA_SEARCH_RESULT_UNCHANGED:
       {
@@ -3395,14 +3524,14 @@ initiate_request (OtPullData *pull_data, const OstreeCollectionRef *ref, const c
                                         ref);
       else
         enqueue_one_static_delta_superblock_request (pull_data, delta_from_revision ?: NULL,
-                                                     to_revision, ref);
+                                                     to_revision, ref, FALSE);
     }
   else
     {
       /* Legacy path without a summary file - let's try a scratch delta, if that
        * doesn't work, it'll drop down to object requests.
        */
-      enqueue_one_static_delta_superblock_request (pull_data, NULL, to_revision, NULL);
+      enqueue_one_static_delta_superblock_request (pull_data, NULL, to_revision, NULL, FALSE);
     }
 
   return TRUE;

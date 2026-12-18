@@ -52,7 +52,7 @@ function verify_initial_contents() {
     assert_file_has_content baz/cow '^moo$'
 }
 
-n_base_tests=35
+n_base_tests=36
 gpg_tests=3
 if has_ostree_feature gpgme; then
     echo "1..$(($n_base_tests+$gpg_tests))"
@@ -583,6 +583,89 @@ assert_file_has_content baz/cow "further modified file for static deltas"
 assert_not_has_file baz/saucer
 
 echo "ok static delta 2"
+
+cd ${test_tmpdir}
+rm scratch-files -rf
+mkdir scratch-files
+for i in $(seq 200); do
+    head -c 1024 /dev/urandom > scratch-files/file${i}
+done
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo commit ${COMMIT_ARGS} -b scratch --tree=dir=scratch-files
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo summary -u
+repo_init --no-sign-verify
+${CMD_PREFIX} ostree --repo=repo pull origin scratch
+
+echo "one changed file" > scratch-files/file1
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo commit ${COMMIT_ARGS} -b scratch --tree=dir=scratch-files
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo static-delta generate --empty scratch
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo summary -u
+${CMD_PREFIX} ostree --repo=repo pull origin scratch > pullstats.txt
+assert_file_has_content pullstats.txt 'content objects fetched'
+assert_not_file_has_content pullstats.txt 'delta parts'
+
+for i in $(seq 200); do
+    head -c 1024 /dev/urandom > scratch-files/file${i}
+done
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo commit ${COMMIT_ARGS} -b scratch --tree=dir=scratch-files
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo static-delta generate --empty scratch
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo summary -u
+${CMD_PREFIX} ostree --repo=repo pull origin scratch > pullstats.txt
+assert_file_has_content pullstats.txt '1 delta parts'
+${CMD_PREFIX} ostree --repo=repo fsck
+
+echo "another changed file" > scratch-files/file1
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo commit ${COMMIT_ARGS} -b scratch --tree=dir=scratch-files
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo static-delta generate --empty --inline scratch
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo summary -u
+${CMD_PREFIX} ostree --repo=repo pull origin scratch > pullstats.txt
+assert_file_has_content pullstats.txt ' 0 content objects fetched'
+${CMD_PREFIX} ostree --repo=repo fsck
+
+for i in $(seq 200); do
+    head -c 1024 /dev/urandom > scratch-files/file${i}
+done
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo commit ${COMMIT_ARGS} -b scratch --tree=dir=scratch-files
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo static-delta generate --empty scratch
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo summary -u
+rm -rf repo-cache
+${CMD_PREFIX} ostree --repo=repo-cache init --mode=archive
+${CMD_PREFIX} ostree --repo=repo-cache pull-local ostree-srv/gnomerepo scratch
+${CMD_PREFIX} ostree --repo=repo pull -L repo-cache origin scratch > pullstats.txt
+assert_file_has_content pullstats.txt ' 0 content objects fetched'
+
+for i in $(seq 200); do
+    head -c 1024 /dev/urandom > scratch-files/file${i}
+done
+scratch_rev=$(${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo commit ${COMMIT_ARGS} -b scratch --timestamp="October 25 1985" --tree=dir=scratch-files)
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo static-delta generate --empty scratch
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo summary -u
+${CMD_PREFIX} ostree --repo=repo pull --commit-metadata-only origin ${scratch_rev}
+if ${CMD_PREFIX} ostree --repo=repo pull -T origin scratch 2>err.txt; then
+    assert_not_reached "pull -T of an older partial commit unexpectedly succeeded"
+fi
+assert_file_has_content err.txt 'chronologically older'
+
+head -c 2000000 /dev/urandom > scratch-files/large
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo commit ${COMMIT_ARGS} -b scratch --tree=dir=scratch-files
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo static-delta generate --empty --inline --min-fallback-size=1 scratch
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo summary -u
+${CMD_PREFIX} ostree --repo=repo-cache pull-local ostree-srv/gnomerepo scratch
+${CMD_PREFIX} ostree --repo=repo pull -L repo-cache origin scratch > pullstats.txt
+assert_file_has_content pullstats.txt ' 0 content objects fetched'
+
+mkdir -p scratch-files/sub
+echo "small file" > scratch-files/sub/small
+for i in $(seq 200); do
+    head -c 1024 /dev/urandom > scratch-files/file${i}
+done
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo commit ${COMMIT_ARGS} -b scratch --tree=dir=scratch-files
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo static-delta generate --empty scratch
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo summary -u
+${CMD_PREFIX} ostree --repo=repo pull --subpath=/sub origin scratch > pullstats.txt
+assert_not_file_has_content pullstats.txt 'delta parts'
+assert_file_has_content pullstats.txt ' 1 content objects fetched'
+
+echo "ok scratch delta used only when cheaper than an object pull"
 
 cd ${test_tmpdir}
 ${CMD_PREFIX} ostree --repo=repo pull origin main main@${rev} main@${rev} main main@${rev} main 
