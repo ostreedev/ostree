@@ -29,6 +29,7 @@
 G_BEGIN_DECLS
 
 GDateTime *_ostree_parse_rfc2616_date_time (const char *buf, size_t len);
+gboolean _ostree_parse_http_date (const char *buf, size_t len, gint64 *unix_seconds);
 
 G_END_DECLS
 

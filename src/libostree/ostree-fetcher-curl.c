@@ -56,6 +56,21 @@
 typedef struct FetcherRequest FetcherRequest;
 typedef struct SockInfo SockInfo;
 
+typedef struct
+{
+  char *uri;
+  int64_t monotonic_deadline_usec;
+} RetryAfter;
+
+static void
+retry_after_clear (gpointer data)
+{
+  RetryAfter *retry = data;
+  g_free (retry->uri);
+}
+
+#define MAX_RETRY_AFTER_SECONDS 60
+
 static int sock_cb (CURL *e, curl_socket_t s, int what, void *cbp, void *sockp);
 static gboolean timer_cb (gpointer data);
 static void sock_unref (SockInfo *f);
@@ -91,6 +106,7 @@ struct OstreeFetcher
   int curl_running;
   GHashTable *outstanding_requests; /* Set<GTask> */
   GHashTable *sockets;              /* Set<SockInfo> */
+  GArray *retry_after_records;
 
   guint64 bytes_transferred;
 };
@@ -117,6 +133,11 @@ struct FetcherRequest
                                 don’t propagate as an error */
   char *out_etag;            /* response ETag */
   guint64 out_last_modified; /* response Last-Modified, seconds since the epoch */
+  char *out_retry_after;
+  GSource *retry_source;
+  int64_t wait_started_usec;
+  int64_t remaining_wait_usec;
+  GPtrArray *previous_retryable_mirror_uris;
 
   CURL *easy;
   char error[CURL_ERROR_SIZE];
@@ -201,6 +222,7 @@ _ostree_fetcher_finalize (GObject *object)
   g_clear_pointer (&self->extra_headers, curl_slist_free_all);
   g_hash_table_unref (self->outstanding_requests);
   g_hash_table_unref (self->sockets);
+  g_array_unref (self->retry_after_records);
   g_clear_pointer (&self->timer_event, destroy_and_unref_source);
   if (self->mainctx)
     g_main_context_unref (self->mainctx);
@@ -242,6 +264,8 @@ _ostree_fetcher_init (OstreeFetcher *self)
   self->outstanding_requests
       = g_hash_table_new_full (NULL, NULL, (GDestroyNotify)g_object_unref, NULL);
   self->sockets = g_hash_table_new_full (NULL, NULL, (GDestroyNotify)sock_unref, NULL);
+  self->retry_after_records = g_array_new (FALSE, FALSE, sizeof (RetryAfter));
+  g_array_set_clear_func (self->retry_after_records, retry_after_clear);
   rc = curl_multi_setopt (self->multi, CURLMOPT_SOCKETFUNCTION, sock_cb);
   g_assert_cmpint (rc, ==, CURLM_OK);
   rc = curl_multi_setopt (self->multi, CURLMOPT_SOCKETDATA, self);
@@ -308,6 +332,125 @@ ensure_tmpfile (FetcherRequest *req, GError **error)
     return _ostree_fetcher_tmpf (req->fetcher->tmpdir_dfd, &req->tmpf, error);
 }
 
+static int64_t
+retry_after_delay_usec (const char *header)
+{
+  if (header == NULL || *header == '\0')
+    return 0;
+  if (strspn (header, "0123456789") == strlen (header))
+    {
+      uint64_t seconds = g_ascii_strtoull (header, NULL, 10);
+      return seconds > G_MAXINT64 / G_USEC_PER_SEC ? G_MAXINT64 : seconds * G_USEC_PER_SEC;
+    }
+
+  gint64 date;
+  if (!_ostree_parse_http_date (header, strlen (header), &date))
+    return 0;
+  int64_t delay = date * G_USEC_PER_SEC - g_get_real_time ();
+  return MAX (0, delay);
+}
+
+static void
+prune_retry_after (OstreeFetcher *fetcher, int64_t now)
+{
+  for (size_t i = 0; i < fetcher->retry_after_records->len;)
+    {
+      RetryAfter *retry = &g_array_index (fetcher->retry_after_records, RetryAfter, i);
+      if (retry->monotonic_deadline_usec <= now)
+        g_array_remove_index_fast (fetcher->retry_after_records, i);
+      else
+        i++;
+    }
+}
+
+static RetryAfter *
+lookup_retry_after (OstreeFetcher *fetcher, const char *uri)
+{
+  for (size_t i = 0; i < fetcher->retry_after_records->len; i++)
+    {
+      RetryAfter *retry = &g_array_index (fetcher->retry_after_records, RetryAfter, i);
+      if (g_str_equal (retry->uri, uri))
+        return retry;
+    }
+  return NULL;
+}
+
+static int64_t
+record_retry_after (FetcherRequest *req, const char *uri)
+{
+  int64_t delay = retry_after_delay_usec (req->out_retry_after);
+  int64_t now = g_get_monotonic_time ();
+  RetryAfter *previous = lookup_retry_after (req->fetcher, uri);
+
+  int64_t deadline_usec = G_MAXINT64;
+  if (now <= G_MAXINT64 - delay)
+    deadline_usec = now + delay;
+  if (previous != NULL)
+    {
+      deadline_usec = MAX (deadline_usec, previous->monotonic_deadline_usec);
+      previous->monotonic_deadline_usec = deadline_usec;
+    }
+  else if (delay > 0)
+    {
+      RetryAfter retry = { g_strdup (uri), deadline_usec };
+      g_array_append_val (req->fetcher->retry_after_records, retry);
+    }
+  return deadline_usec - now;
+}
+
+static void
+remove_outstanding_request (OstreeFetcher *self, GTask *task)
+{
+  g_hash_table_remove (self->outstanding_requests, task);
+  if (g_hash_table_size (self->outstanding_requests) == 0)
+    g_clear_pointer (&self->mainctx, g_main_context_unref);
+}
+
+static GIOErrorEnum
+mirror_retry_error_code (FetcherRequest *req)
+{
+  int64_t now = g_get_monotonic_time ();
+  GPtrArray *uris = req->previous_retryable_mirror_uris;
+  for (size_t i = 0; uris != NULL && i < uris->len; i++)
+    {
+      RetryAfter *retry = lookup_retry_after (req->fetcher, uris->pdata[i]);
+      if (retry == NULL
+          || retry->monotonic_deadline_usec - now <= MAX_RETRY_AFTER_SECONDS * G_USEC_PER_SEC)
+        return G_IO_ERROR_TIMED_OUT;
+    }
+  return G_IO_ERROR_FAILED;
+}
+
+static gboolean
+handle_http_failure (FetcherRequest *req, GTask *task, long response, const char *effective_url,
+                     gboolean wait_too_long)
+{
+  GIOErrorEnum code
+      = _ostree_fetcher_http_status_code_to_io_error (response, req->fetcher->opt_retry_all);
+
+  if (req->idx + 1 < req->mirrorlist->len)
+    {
+      if (code == G_IO_ERROR_TIMED_OUT && !wait_too_long)
+        {
+          if (req->previous_retryable_mirror_uris == NULL)
+            req->previous_retryable_mirror_uris = g_ptr_array_new_with_free_func (g_free);
+          g_ptr_array_add (req->previous_retryable_mirror_uris,
+                           request_get_uri (req, req->mirrorlist->pdata[req->idx]));
+        }
+      return TRUE;
+    }
+
+  if (wait_too_long)
+    code = mirror_retry_error_code (req);
+  g_autofree char *message
+      = g_strdup_printf ("While fetching %s: Server returned HTTP %ld", effective_url, response);
+  g_task_return_new_error (task, G_IO_ERROR, code, "%s", message);
+  if (req->fetcher->remote_name
+      && !((req->flags & OSTREE_FETCHER_REQUEST_OPTIONAL_CONTENT) && code == G_IO_ERROR_NOT_FOUND))
+    _ostree_fetcher_journal_failure (req->fetcher->remote_name, effective_url, message);
+  return FALSE;
+}
+
 /* Check for completed transfers, and remove their easy handles */
 static void
 check_multi_info (OstreeFetcher *fetcher)
@@ -344,8 +487,22 @@ check_multi_info (OstreeFetcher *fetcher)
 
       gboolean retry_all = (!is_file && req->fetcher->opt_retry_all);
 
-      if (req->caught_write_error)
-        g_task_return_error (task, g_steal_pointer (&req->caught_write_error));
+      rc = curl_easy_getinfo (easy, CURLINFO_RESPONSE_CODE, &response);
+      g_assert_cmpint (rc, ==, CURLM_OK);
+
+      gboolean wait_too_long = FALSE;
+      if (retry_all && response == 503)
+        {
+          g_autofree char *uri = request_get_uri (req, req->mirrorlist->pdata[req->idx]);
+          wait_too_long = record_retry_after (req, uri) > MAX_RETRY_AFTER_SECONDS * G_USEC_PER_SEC;
+        }
+      g_autoptr (GError) transfer_error = g_steal_pointer (&req->caught_write_error);
+      if (transfer_error
+          || g_cancellable_set_error_if_cancelled (g_task_get_cancellable (task), &transfer_error))
+        g_task_return_error (task, g_steal_pointer (&transfer_error));
+      else if (!is_file && !(response >= 200 && response < 300) && response != 304
+               && (curlres == CURLE_OK || (retry_all && response == 503)))
+        continued_request = handle_http_failure (req, task, response, eff_url, wait_too_long);
       else if (curlres != CURLE_OK)
         {
           if (is_file && curlres == CURLE_FILE_COULDNT_READ_FILE)
@@ -368,9 +525,6 @@ check_multi_info (OstreeFetcher *fetcher)
         }
       else
         {
-          rc = curl_easy_getinfo (easy, CURLINFO_RESPONSE_CODE, &response);
-          g_assert_cmpint (rc, ==, CURLM_OK);
-
           if (!is_file && response == 304
               && (req->if_none_match != NULL || req->if_modified_since > 0))
             {
@@ -380,28 +534,7 @@ check_multi_info (OstreeFetcher *fetcher)
               req->out_not_modified = TRUE;
             }
 
-          if (!is_file && !(response >= 200 && response < 300) && response != 304)
-            {
-              GIOErrorEnum giocode
-                  = _ostree_fetcher_http_status_code_to_io_error (response, retry_all);
-
-              if (req->idx + 1 == req->mirrorlist->len)
-                {
-                  g_autofree char *response_msg = g_strdup_printf (
-                      "While fetching %s: Server returned HTTP %lu", eff_url, response);
-                  g_task_return_new_error (task, G_IO_ERROR, giocode, "%s", response_msg);
-                  if (req->fetcher->remote_name
-                      && !((req->flags & OSTREE_FETCHER_REQUEST_OPTIONAL_CONTENT) > 0
-                           && giocode == G_IO_ERROR_NOT_FOUND))
-                    _ostree_fetcher_journal_failure (req->fetcher->remote_name, eff_url,
-                                                     response_msg);
-                }
-              else
-                {
-                  continued_request = TRUE;
-                }
-            }
-          else if (req->is_membuf)
+          if (req->is_membuf)
             {
               GBytes *ret;
               if ((req->flags & OSTREE_FETCHER_REQUEST_NUL_TERMINATION) > 0)
@@ -436,16 +569,16 @@ check_multi_info (OstreeFetcher *fetcher)
       g_assert_cmpint (rc, ==, CURLM_OK);
       if (continued_request)
         {
+          if (req->output_buf != NULL)
+            g_string_truncate (req->output_buf, 0);
+          glnx_tmpfile_clear (&req->tmpf);
+          req->current_size = 0;
           req->idx++;
           initiate_next_curl_request (req, task);
         }
       else
         {
-          g_hash_table_remove (fetcher->outstanding_requests, task);
-          if (g_hash_table_size (fetcher->outstanding_requests) == 0)
-            {
-              g_clear_pointer (&fetcher->mainctx, g_main_context_unref);
-            }
+          remove_outstanding_request (fetcher, task);
         }
     }
 }
@@ -627,6 +760,14 @@ write_cb (void *ptr, size_t size, size_t nmemb, void *data)
   return realsize;
 }
 
+static void
+clear_response_headers (FetcherRequest *req)
+{
+  g_clear_pointer (&req->out_retry_after, g_free);
+  g_clear_pointer (&req->out_etag, g_free);
+  req->out_last_modified = 0;
+}
+
 /* CURLOPT_HEADERFUNCTION */
 static size_t
 response_header_cb (const char *buffer, size_t size, size_t n_items, void *user_data)
@@ -646,8 +787,25 @@ response_header_cb (const char *buffer, size_t size, size_t n_items, void *user_
   g_autofree char *line = g_strndup (buffer, real_size);
   const char *etag_header = "ETag:";
   const char *last_modified_header = "Last-Modified:";
+  const char *retry_after_header = "Retry-After:";
 
-  if (g_ascii_strncasecmp (line, etag_header, strlen (etag_header)) == 0)
+  if (g_str_has_prefix (line, "HTTP/"))
+    clear_response_headers (req);
+  else if (g_ascii_strncasecmp (line, retry_after_header, strlen (retry_after_header)) == 0)
+    {
+      const char *value = line + strlen (retry_after_header);
+      value += strspn (value, " \t");
+      size_t len = strlen (value);
+      if (len > 0 && value[len - 1] == '\n')
+        len--;
+      if (len > 0 && value[len - 1] == '\r')
+        len--;
+      while (len > 0 && (value[len - 1] == ' ' || value[len - 1] == '\t'))
+        len--;
+      g_free (req->out_retry_after);
+      req->out_retry_after = g_strndup (value, len);
+    }
+  else if (g_ascii_strncasecmp (line, etag_header, strlen (etag_header)) == 0)
     {
       g_free (req->out_etag);
       req->out_etag = g_strdup (g_strstrip (line + strlen (etag_header)));
@@ -657,6 +815,14 @@ response_header_cb (const char *buffer, size_t size, size_t n_items, void *user_
       const char *lm = g_strstrip (line + strlen (last_modified_header));
       g_autoptr (GDateTime) dt = _ostree_parse_rfc2616_date_time (lm, strlen (lm));
       req->out_last_modified = (dt != NULL) ? g_date_time_to_unix (dt) : 0;
+    }
+  else if (req->fetcher->opt_retry_all && (line[0] == '\r' || line[0] == '\n'))
+    {
+      long response;
+      CURLcode rc = curl_easy_getinfo (req->easy, CURLINFO_RESPONSE_CODE, &response);
+      g_assert_cmpint (rc, ==, CURLE_OK);
+      if (response == 503)
+        return 0;
     }
 
   return real_size;
@@ -691,6 +857,9 @@ request_unref (FetcherRequest *req)
     g_string_free (req->output_buf, TRUE);
   g_free (req->if_none_match);
   g_free (req->out_etag);
+  g_free (req->out_retry_after);
+  g_clear_pointer (&req->retry_source, destroy_and_unref_source);
+  g_clear_pointer (&req->previous_retryable_mirror_uris, g_ptr_array_unref);
   g_clear_pointer (&req->req_headers, curl_slist_free_all);
   curl_easy_cleanup (req->easy);
 
@@ -808,25 +977,75 @@ adopt_steal_mainctx (OstreeFetcher *self, GMainContext *mainctx)
     setsock (fdp, fdp->sockfd, fdp->action, self);
 }
 
+static gboolean
+retry_after_cb (gpointer user_data)
+{
+  GTask *task = user_data;
+  FetcherRequest *req = g_task_get_task_data (task);
+  OstreeFetcher *self = req->fetcher;
+
+  g_clear_pointer (&req->retry_source, destroy_and_unref_source);
+  req->remaining_wait_usec -= g_get_monotonic_time () - req->wait_started_usec;
+  if (g_task_return_error_if_cancelled (task))
+    remove_outstanding_request (self, task);
+  else
+    initiate_next_curl_request (req, task);
+  return G_SOURCE_REMOVE;
+}
+
 static void
 initiate_next_curl_request (FetcherRequest *req, GTask *task)
 {
   CURLcode rc;
   OstreeFetcher *self = req->fetcher;
 
+  int64_t now = g_get_monotonic_time ();
+  prune_retry_after (self, now);
+  g_autofree char *uri = NULL;
+  for (; req->idx < req->mirrorlist->len; req->idx++)
+    {
+      g_free (uri);
+      uri = request_get_uri (req, req->mirrorlist->pdata[req->idx]);
+      RetryAfter *retry = lookup_retry_after (self, uri);
+      if (retry == NULL)
+        break;
+      if (retry->monotonic_deadline_usec - now > req->remaining_wait_usec)
+        continue;
+
+      req->wait_started_usec = now;
+      req->retry_source = g_timeout_source_new (0);
+      g_source_set_ready_time (req->retry_source, retry->monotonic_deadline_usec);
+      g_source_set_priority (req->retry_source, g_task_get_priority (task));
+      g_source_set_callback (req->retry_source, retry_after_cb, task, NULL);
+      GCancellable *cancellable = g_task_get_cancellable (task);
+      if (cancellable != NULL)
+        {
+          g_autoptr (GSource) cancel_source = g_cancellable_source_new (cancellable);
+          g_source_set_dummy_callback (cancel_source);
+          g_source_add_child_source (req->retry_source, cancel_source);
+        }
+      g_source_attach (req->retry_source, self->mainctx);
+      return;
+    }
+  if (req->idx == req->mirrorlist->len)
+    {
+      g_task_return_new_error (task, G_IO_ERROR, mirror_retry_error_code (req),
+                               "Retry-After for %s exceeds maximum wait of %u seconds", uri,
+                               MAX_RETRY_AFTER_SECONDS);
+      remove_outstanding_request (self, task);
+      return;
+    }
+
   if (req->easy)
     curl_easy_cleanup (req->easy);
+  g_clear_pointer (&req->req_headers, curl_slist_free_all);
+  clear_response_headers (req);
   req->easy = curl_easy_init ();
   g_assert (req->easy);
 
-  g_assert_cmpint (req->idx, <, req->mirrorlist->len);
-
   GUri *baseuri = req->mirrorlist->pdata[req->idx];
-  {
-    g_autofree char *uri = request_get_uri (req, baseuri);
-    rc = curl_easy_setopt (req->easy, CURLOPT_URL, uri);
-    g_assert_cmpint (rc, ==, CURLM_OK);
-  }
+  rc = curl_easy_setopt (req->easy, CURLOPT_URL, uri);
+  g_assert_cmpint (rc, ==, CURLM_OK);
 
   rc = curl_easy_setopt (req->easy, CURLOPT_USERAGENT,
                          self->custom_user_agent ?: OSTREE_FETCHER_USERAGENT_STRING);
@@ -1032,6 +1251,7 @@ _ostree_fetcher_request_async (OstreeFetcher *self, GPtrArray *mirrorlist, const
   req->mirrorlist = g_ptr_array_ref (mirrorlist);
   req->filename = g_strdup (filename);
   req->max_size = max_size;
+  req->remaining_wait_usec = MAX_RETRY_AFTER_SECONDS * G_USEC_PER_SEC;
   req->flags = flags;
   req->if_none_match = g_strdup (if_none_match);
   req->if_modified_since = if_modified_since;
@@ -1048,9 +1268,8 @@ _ostree_fetcher_request_async (OstreeFetcher *self, GPtrArray *mirrorlist, const
   g_task_set_source_tag (task, _ostree_fetcher_request_async);
   g_task_set_task_data (task, req, (GDestroyNotify)request_unref);
 
+  g_hash_table_add (self->outstanding_requests, g_object_ref (task));
   initiate_next_curl_request (req, task);
-
-  g_hash_table_add (self->outstanding_requests, g_steal_pointer (&task));
 }
 
 void
