@@ -28,6 +28,7 @@ This guide requires:
   - [ ] move the new-symbols stanza (if any) from `src/libostree/libostree-devel.sym` to `src/libostree/libostree-released.sym`
   - [ ] comment the `src/libostree/libostree-devel.sym` include in `Makefile-libostree.am`
   - [ ] update `tests/test-symbols.sh` with the new digest from `sha256sum src/libostree/libostree-released.sym`
+  - [ ] `sed -i -e "s/^Version:.*/Version: ${RELEASE_VER}/" packaging/ostree.spec`
   - [ ] `git commit -a -m "Release ${RELEASE_VER}"`
   - [ ] `RELEASE_COMMIT=$(git rev-parse HEAD)`
   - [ ] `./autogen.sh && make dist`
@@ -51,8 +52,12 @@ This guide requires:
 - Publish the release and artifacts on GitHub:
   - [ ] find the new tag in the [GitHub tag list](https://github.com/ostreedev/ostree/tags) and click the triple dots menu, then create a release for it
   - [ ] write a short changelog (i.e. re-use the PR content)
-  - [ ] attach `libostree-{RELEASE_VER}.tar.xz`
+  - [ ] attach `libostree-{RELEASE_VER}.tar.xz` before publishing: publishing triggers Packit, which fetches the tarball from the release
   - [ ] publish release
+
+- Update Fedora:
+  - [ ] Packit opens a pull request in [Fedora dist-git](https://src.fedoraproject.org/rpms/ostree/pull-requests) for each active Fedora branch; review and merge them
+  - [ ] Packit then builds them in Koji and files the Bodhi updates for the branched releases; check that they appear
 
 - Clean up:
   - [ ] `git clean -fd`
