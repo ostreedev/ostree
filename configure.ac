@@ -97,6 +97,8 @@ AC_SUBST([OSTREE_FEATURES])
 
 GLIB_TESTS
 LIBGLNX_CONFIGURE
+dnl libglnx's glnx-missing-syscall.h needs this, but only its meson build checks it
+AC_CHECK_DECLS([name_to_handle_at], [], [], [[#include <fcntl.h>]])
 
 dnl These bits attempt to mirror https://github.com/coreutils/gnulib/blob/e369b04cca4da1534c98628b8ee4648bfca2bb3a/m4/parse-datetime.m4#L27
 AC_CHECK_FUNCS([nanotime clock_gettime])
