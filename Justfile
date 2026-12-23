@@ -2,7 +2,8 @@
 osid := `. /usr/lib/os-release && echo $ID`
 
 stream := env('STREAM', 'stream9')
-build_args := "--jobs=4 --build-arg=base=quay.io/centos-bootc/centos-bootc:"+stream
+base := "quay.io/centos-bootc/centos-bootc:"+stream
+build_args := "--jobs=4 --build-arg=base="+base
 
 # Build RPMs into target/packages/
 package:
@@ -25,6 +26,9 @@ package:
 # Build the container image from current sources
 build *ARGS:
     podman build {{build_args}} -t localhost/ostree {{ARGS}} .
+
+build-flatpak *ARGS:
+    podman build --jobs=4 --build-arg=base=quay.io/fedora/fedora-bootc:44 --target flatpak -t localhost/ostree-flatpak {{ARGS}} .
 
 build-unittest *ARGS:
     podman build {{build_args}} --target build -t localhost/ostree-buildroot {{ARGS}} .
@@ -115,7 +119,10 @@ integration-ephemeral *ARGS:
 # Each plan runs in its own VM for isolation, following the
 # bootc-dev/bootc cargo xtask run-tmt pattern.
 test-tmt *ARGS: build
-    cargo run --manifest-path tests/xtask/Cargo.toml -- run-tmt {{ARGS}}
+    cargo run --manifest-path tests/xtask/Cargo.toml -- run-tmt --filter /plans/integration/ {{ARGS}}
+
+test-flatpak: build-flatpak
+    cargo run --manifest-path tests/xtask/Cargo.toml -- run-tmt --image localhost/ostree-flatpak --filesystem xfs --filter /plans/flatpak
 
 # Remove any leftover integration test VMs
 integration-cleanup:

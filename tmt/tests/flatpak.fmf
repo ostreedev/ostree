@@ -1,0 +1,30 @@
+summary: Run Flatpak's user and system installation tests
+duration: 30m
+test: |
+  set -euo pipefail
+  home=$(getent passwd flatpak-test | cut -d: -f6)
+  install -d -o flatpak-test -g flatpak-test "$home"
+  logs=$(mktemp -d)
+  chown flatpak-test:flatpak-test "$logs"
+  trap 'mv "$logs" "$TMT_TEST_DATA/flatpak-logs"' EXIT
+  # runuser keeps root's XDG_RUNTIME_DIR, which the test user can't write.
+  rundir=/run/user/$(id -u flatpak-test)
+  install -d -m 700 -o flatpak-test -g flatpak-test "$rundir"
+  cd "$home"
+  runuser -u flatpak-test -- env XDG_RUNTIME_DIR="$rundir" \
+      gnome-desktop-testing-runner -L "$logs" Flatpak
+
+  # The runner reports PASS for a script that skipped itself. The system
+  # variants skip when revokefs can't get FUSE, which is the case this test
+  # exists to cover, so fail on those skips and require that a system test
+  # actually ran. Other skips, such as a missing optional helper, are fine.
+  if grep -E '^1\.\.0 # SKIP .*(fusermount|FUSE|/dev/fuse|/etc/mtab)' \
+      "$logs"/Flatpak_*@system[,.]*.test.txt; then
+      echo "revokefs could not use FUSE" >&2
+      exit 1
+  fi
+  if ! awk '/^ok([[:space:]]|$)/ && tolower($0) !~ /# *skip/ { ran=1 } END { exit !ran }' \
+      "$logs/Flatpak_test-repo@system.wrap.test.txt"; then
+      echo "No system test ran in test-repo@system.wrap" >&2
+      exit 1
+  fi

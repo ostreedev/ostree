@@ -42,7 +42,7 @@ pkg_install_if_os() {
 pkg_install_buildroot() {
     case "${OS_ID}" in
         fedora)
-            pkg_install dnf-plugins-core @buildsys-build;;
+            pkg_install 'dnf5-command(builddep)' @buildsys-build;;
         centos)
             # Sadly this stuff is actually hardcoded in *Python code* in mock...
             dnf -y install dnf-utils

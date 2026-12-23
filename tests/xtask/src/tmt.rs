@@ -19,6 +19,11 @@ pub(crate) struct RunTmtArgs {
     #[clap(long)]
     filter: Vec<String>,
 
+    /// Root filesystem type for the VM's disk, passed to `bcvk libvirt run`;
+    /// needed for base images that ship no bootc install configuration.
+    #[clap(long)]
+    filesystem: Option<String>,
+
     /// Extra arguments to pass to `tmt run`.
     #[clap(last = true)]
     tmt_args: Vec<String>,
@@ -117,9 +122,17 @@ fn discover_plans(sh: &Shell, filters: &[String]) -> Result<Vec<String>> {
 /// Run a single TMT plan in a dedicated bcvk VM.
 fn run_plan(sh: &Shell, args: &RunTmtArgs, image: &str, plan: &str, vm_name: &str) -> Result<()> {
     // Launch the VM
-    cmd!(sh, "bcvk libvirt run --name {vm_name} --detach {image}")
-        .run()
-        .context("Failed to launch VM")?;
+    let filesystem_args = args
+        .filesystem
+        .as_deref()
+        .map(|fs| vec!["--filesystem", fs])
+        .unwrap_or_default();
+    cmd!(
+        sh,
+        "bcvk libvirt run --name {vm_name} --detach {filesystem_args...} {image}"
+    )
+    .run()
+    .context("Failed to launch VM")?;
 
     // Wait for SSH
     wait_for_ssh(sh, vm_name)?;
