@@ -49,6 +49,10 @@ static int basefd = -1;
  * What we're really doing is breaking hardlinks.
  */
 static gboolean opt_copyup;
+#if FUSE_USE_VERSION >= 31
+/* FUSE 3 no longer accepts -o direct_io, it has to be set in fuse_config */
+static gboolean opt_direct_io;
+#endif
 
 static inline const char *
 ENSURE_RELPATH (const char *path)
@@ -646,6 +650,18 @@ callback_removexattr (const char *path, const char *name)
   return 0;
 }
 
+#if FUSE_USE_VERSION >= 31
+static void *
+callback_init (struct fuse_conn_info *conn, struct fuse_config *cfg)
+{
+  (void)conn;
+
+  if (opt_direct_io)
+    cfg->direct_io = 1;
+  return NULL;
+}
+#endif
+
 struct fuse_operations callback_oper = { .getattr = callback_getattr,
                                          .readlink = callback_readlink,
                                          .readdir = callback_readdir,
@@ -721,6 +737,13 @@ rofs_parse_opt (void *data, const char *arg, int key, struct fuse_args *outargs)
           return 1;
         }
     case FUSE_OPT_KEY_OPT:
+#if FUSE_USE_VERSION >= 31
+      if (g_str_equal (arg, "direct_io"))
+        {
+          opt_direct_io = TRUE;
+          return 0;
+        }
+#endif
       return 1;
     case KEY_HELP:
       usage (outargs->argv[0]);
@@ -759,6 +782,10 @@ main (int argc, char *argv[])
       fprintf (stderr, "see `%s -h' for usage\n", argv[0]);
       exit (EXIT_FAILURE);
     }
+
+#if FUSE_USE_VERSION >= 31
+  callback_oper.init = callback_init;
+#endif
 
   // Refer to https://man.openbsd.org/fuse_main.3
   return (fuse_main (args.argc, args.argv, &callback_oper, NULL));
