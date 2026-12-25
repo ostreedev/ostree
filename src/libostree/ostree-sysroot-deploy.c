@@ -348,6 +348,44 @@ copy_dir_recurse (int src_parent_dfd, int dest_parent_dfd, const char *name,
   return TRUE;
 }
 
+/* Open the directory at @path in the new deployment's /etc.  That /etc is a
+ * verbatim checkout of the commit's /usr/etc, so a symlink in it is content we
+ * don't control, and openat()/mkdirat() would follow one in any component but
+ * the last.  Resolve the whole path with GLNX_CHASE_RESOLVE_BENEATH instead: a
+ * symlink that stays inside the new /etc resolves as before, and an absolute
+ * one or a `..` chain leaving it fails rather than sending the merge outside of
+ * the deployment.  Unlike GLNX_CHASE_RESOLVE_IN_ROOT, this never rewrites the
+ * resolution, so the result still matches what the @new_etc_fd-relative calls
+ * further down reach.  If @path doesn't exist, @out_dfd is set to -1 and %TRUE
+ * is returned.
+ */
+static gboolean
+open_etc_subdir_beneath (int new_etc_fd, const char *path, int *out_dfd, GError **error)
+{
+  g_autoptr (GError) local_error = NULL;
+  glnx_autofd int path_fd = glnx_chaseat (
+      new_etc_fd, path, GLNX_CHASE_RESOLVE_BENEATH | GLNX_CHASE_MUST_BE_DIRECTORY, &local_error);
+  if (path_fd < 0)
+    {
+      if (g_error_matches (local_error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND))
+        {
+          *out_dfd = -1;
+          return TRUE;
+        }
+      g_propagate_prefixed_error (error, g_steal_pointer (&local_error),
+                                  "Resolving %s in new /etc: ", path);
+      return FALSE;
+    }
+
+  /* glnx_chaseat() returns an O_PATH fd */
+  int dfd = glnx_fd_reopen (path_fd, O_RDONLY | O_DIRECTORY, error);
+  if (dfd < 0)
+    return glnx_prefix_error (error, "Opening %s in new /etc", path);
+
+  *out_dfd = dfd;
+  return TRUE;
+}
+
 /* If a chain of directories is added, this function will ensure
  * they're created.
  */
@@ -365,39 +403,28 @@ ensure_directory_from_template (int orig_etc_fd, int modified_etc_fd, int new_et
   if (!glnx_opendirat (modified_etc_fd, path, TRUE, &src_dfd, error))
     return FALSE;
 
-  /* Create with mode 0700, we'll fchmod/fchown later */
-again:
-  if (mkdirat (new_etc_fd, path, 0700) != 0)
+  g_autofree char *parent_path = g_path_get_dirname (path);
+  g_autofree char *name = g_path_get_basename (path);
+  glnx_autofd int parent_dfd = -1;
+  if (!open_etc_subdir_beneath (new_etc_fd, parent_path, &parent_dfd, error))
+    return FALSE;
+  if (parent_dfd < 0)
     {
-      if (errno == EEXIST)
-        {
-          /* Fall through */
-        }
-      else if (errno == ENOENT)
-        {
-          g_autofree char *parent_path = g_path_get_dirname (path);
-
-          if (strcmp (parent_path, ".") != 0)
-            {
-              if (!ensure_directory_from_template (orig_etc_fd, modified_etc_fd, new_etc_fd,
-                                                   parent_path, NULL, flags, cancellable, error))
-                return FALSE;
-
-              /* Loop */
-              goto again;
-            }
-          else
-            {
-              /* Fall through...shouldn't happen, but we'll propagate
-               * an error from open. */
-            }
-        }
-      else
-        return glnx_throw_errno_prefix (error, "mkdirat");
+      /* A missing parent is created from its own template first */
+      g_assert (!g_str_equal (parent_path, "."));
+      if (!ensure_directory_from_template (orig_etc_fd, modified_etc_fd, new_etc_fd, parent_path,
+                                           &parent_dfd, flags, cancellable, error))
+        return FALSE;
     }
 
-  if (!glnx_opendirat (new_etc_fd, path, TRUE, &target_dfd, error))
+  /* Create with mode 0700, we'll fchmod/fchown later */
+  if (mkdirat (parent_dfd, name, 0700) != 0 && errno != EEXIST)
+    return glnx_throw_errno_prefix (error, "mkdirat");
+
+  if (!open_etc_subdir_beneath (new_etc_fd, path, &target_dfd, error))
     return FALSE;
+  if (target_dfd < 0)
+    return glnx_throw (error, "Failed to resolve %s in new /etc", path);
 
   if (!dirfd_copy_attributes_and_xattrs (modified_etc_fd, path, src_dfd, target_dfd,
                                          sysroot_flags_to_copy_flags (0, flags), cancellable,
@@ -574,7 +601,16 @@ merge_configuration_from (OstreeSysroot *sysroot, OstreeDeployment *merge_deploy
       path = g_file_get_relative_path (orig_etc, file);
       g_assert (path);
 
-      if (!glnx_shutil_rm_rf_at (new_etc_fd, path, cancellable, error))
+      g_autofree char *parent_path = g_path_get_dirname (path);
+      g_autofree char *name = g_path_get_basename (path);
+      glnx_autofd int parent_dfd = -1;
+      if (!open_etc_subdir_beneath (new_etc_fd, parent_path, &parent_dfd, error))
+        return FALSE;
+      /* Nothing to remove */
+      if (parent_dfd < 0)
+        continue;
+
+      if (!glnx_shutil_rm_rf_at (parent_dfd, name, cancellable, error))
         return FALSE;
     }
 
