@@ -116,7 +116,9 @@ License along with this library. If not, see <https://www.gnu.org/licenses/>.
                 <term><option>--subpath</option>=SUBPATH</term>
 
                 <listitem><para>
-                    Only pull the provided subpath.
+                    Only pull the provided subpath. Static deltas contain the whole
+                    tree, so they are not used unless
+                    <option>--require-static-deltas</option> is also given.
                 </para></listitem>
             </varlistentry>
 

@@ -531,8 +531,8 @@ matches_pull_dir (const char *current_file, const char *pull_dir, gboolean curre
     {
       rest = current_file + strlen (pull_dir);
       /* Only match if the prefix match matched the entire directory
-         component */
-      return *rest == '/';
+         component; the pull dir may end with a slash */
+      return *rest == '/' || rest[-1] == '/';
     }
 
   return FALSE;
@@ -3419,12 +3419,11 @@ initiate_delta_request (OtPullData *pull_data, const OstreeCollectionRef *ref,
                                                    ref, FALSE);
       break;
     case DELTA_SEARCH_RESULT_SCRATCH:
-      if (delta_from_revision != NULL && pull_data->dirs != NULL)
-        queue_scan_one_metadata_object (pull_data, to_revision, OSTREE_OBJECT_TYPE_COMMIT, NULL, 0,
-                                        ref);
-      else
-        enqueue_one_static_delta_superblock_request (pull_data, NULL, to_revision, ref,
-                                                     delta_from_revision != NULL);
+      /* With subpaths, deltas are only used if they're required, so don't
+       * compare with an object pull then. */
+      enqueue_one_static_delta_superblock_request (pull_data, NULL, to_revision, ref,
+                                                   delta_from_revision != NULL
+                                                       && pull_data->dirs == NULL);
       break;
     case DELTA_SEARCH_RESULT_UNCHANGED:
       {
@@ -4139,6 +4138,11 @@ ostree_repo_pull_with_options (OstreeRepo *self, const char *remote_name_or_base
   /* It's not efficient to use static deltas if all we want is the commit
    * metadata. */
   if (pull_data->is_commit_only)
+    pull_data->disable_static_deltas = TRUE;
+
+  /* Deltas always contain the whole tree, so don't use them if only some
+   * paths were requested, unless they're required. */
+  if (pull_data->dirs != NULL && !pull_data->require_static_deltas)
     pull_data->disable_static_deltas = TRUE;
 
   /* Compute the set of collection-refs (and optional commit id) to fetch */
