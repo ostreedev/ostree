@@ -23,7 +23,7 @@ set -euo pipefail
 
 setup_fake_remote_repo1 "archive"
 
-echo '1..4'
+echo '1..5'
 
 repopath=${test_tmpdir}/ostree-srv/gnomerepo
 cp -a ${repopath} ${repopath}.orig
@@ -77,3 +77,43 @@ ${CMD_PREFIX} ostree --repo=repo ls origin:main /baz/deeper
 echo "ok prune with commitpartial"
 
 done
+
+cd ${test_tmpdir}
+mkdir extra
+head -c 1000000 /dev/urandom > extra/large
+prev_rev=$(${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo commit -b main --tree=ref=main --tree=dir=extra)
+echo small > extra/small
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo commit -b main --tree=ref=main --tree=dir=extra
+
+repo_init_http() {
+    rm repo -rf
+    ostree_repo_init repo
+    ${CMD_PREFIX} ostree --repo=repo remote add --set=gpg-verify=false origin $(cat httpd-address)/ostree/gnomerepo
+}
+
+# Only a delta from scratch
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo static-delta generate --empty main
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo summary -u
+for subpath in /baz/deeper /baz/deeper/; do
+    repo_init_http
+    ${CMD_PREFIX} ostree --repo=repo pull --subpath=${subpath} origin main > pullstats.txt
+    assert_not_file_has_content pullstats.txt 'delta parts'
+    ${CMD_PREFIX} ostree --repo=repo ls origin:main /baz/deeper
+done
+
+# Required deltas are used, even if an object pull is cheaper
+repo_init_http
+${CMD_PREFIX} ostree --repo=repo pull --disable-static-deltas origin main@${prev_rev}
+${CMD_PREFIX} ostree --repo=repo pull --require-static-deltas --subpath=/baz/deeper origin main > pullstats.txt
+assert_file_has_content pullstats.txt 'delta parts'
+
+# A delta from the previous commit
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo static-delta generate main
+${CMD_PREFIX} ostree --repo=ostree-srv/gnomerepo summary -u
+repo_init_http
+${CMD_PREFIX} ostree --repo=repo pull --disable-static-deltas origin main@${prev_rev}
+${CMD_PREFIX} ostree --repo=repo pull --subpath=/baz/deeper origin main > pullstats.txt
+assert_not_file_has_content pullstats.txt 'delta parts'
+${CMD_PREFIX} ostree --repo=repo ls origin:main /baz/deeper
+
+echo "ok subpaths with static deltas"
