@@ -103,11 +103,44 @@ test_ot_parse_keyvalue (void)
   }
 }
 
+static void
+test_ot_escape_control (void)
+{
+  const struct
+  {
+    const char *str;
+    const char *exceptions;
+    const char *expected;
+  } tests[] = {
+    { NULL, NULL, NULL },
+    { "", NULL, "" },
+    { "a \\x1b \"b\" 'c' %s", NULL, "a \\x1b \"b\" 'c' %s" },
+    { "\xc3\xa9 \xe4\xb8\xad \xd8\xb9 \xf0\x9f\x98\x80", NULL,
+      "\xc3\xa9 \xe4\xb8\xad \xd8\xb9 \xf0\x9f\x98\x80" },
+    { "\x01\x1b[2K\x1f ~\x7f", NULL, "\\x01\\x1b[2K\\x1f ~\\x7f" },
+    { "a\tb\r\n", NULL, "a\\x09b\\x0d\\x0a" },
+    { "a\tb\r\n", "\t", "a\tb\\x0d\\x0a" },
+    /* C1 control characters: U+0080, U+009B (CSI), U+009F; U+00A0 isn't one */
+    { "\xc2\x80\xc2\x9b\xc2\x9f\xc2\xa0", "\t", "\\xc2\\x80\\xc2\\x9b\\xc2\\x9f\xc2\xa0" },
+    /* Invalid, then truncated UTF-8 */
+    { "\x9b"
+      "2K\xe4\xb8",
+      "\t", "\\x9b2K\\xe4\\xb8" },
+  };
+
+  for (guint i = 0; i < G_N_ELEMENTS (tests); i++)
+    {
+      g_autofree char *escaped = ot_escape_control (tests[i].str, tests[i].exceptions);
+      g_assert_cmpstr (escaped, ==, tests[i].expected);
+    }
+}
+
 int
 main (int argc, char **argv)
 {
   g_test_init (&argc, &argv, NULL);
   g_test_add_func ("/ot-tool-util/parse-boolean", test_ot_parse_boolean);
   g_test_add_func ("/ot-tool-util/parse-keyvalue", test_ot_parse_keyvalue);
+  g_test_add_func ("/ot-tool-util/escape-control", test_ot_escape_control);
   return g_test_run ();
 }

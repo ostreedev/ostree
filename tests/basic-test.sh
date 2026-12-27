@@ -19,7 +19,7 @@
 
 set -euo pipefail
 
-echo "1..$((95 + ${extra_basic_tests:-0}))"
+echo "1..$((96 + ${extra_basic_tests:-0}))"
 
 CHECKOUT_U_ARG=""
 CHECKOUT_H_ARGS="-H"
@@ -980,6 +980,25 @@ $OSTREE show test4 > show-output
 assert_file_has_content show-output "Third commit"
 assert_file_has_content show-output "commit $checksum"
 echo "ok show full output"
+
+# Control characters in text from a commit must not reach the terminal. UTF-8,
+# tabs, backslashes and the line breaks of the body are printed as they are,
+# also CRLF.
+esc=$(printf '\033')
+printf 'caf\303\251\tC:\\dir\n\nline %s[1A%s[2K\nc\rr\r\nend\n' ${esc} ${esc} > body.txt
+$OSTREE commit ${COMMIT_ARGS} -b test-control --tree=ref=test2 -F body.txt \
+    -s "subject ${esc}]0;title" --add-metadata-string=version="1${esc}[8m
+Fake: line"
+printf '%s\n' 'Version: 1\x1b[8m\x0aFake: line' '' '    subject \x1b]0;title' '' \
+    "$(printf '    caf\303\251\tC:\\dir')" '    ' '    line \x1b[1A\x1b[2K' $'    c\\x0dr\r' '    end' '' > expected.txt
+for cmd in show log; do
+    $OSTREE $cmd test-control > output.txt
+    sed -n '/^Version/,$p' output.txt > actual.txt
+    assert_files_equal expected.txt actual.txt
+done
+$OSTREE refs --delete test-control
+rm body.txt expected.txt output.txt actual.txt
+echo "ok show and log escape control characters"
 
 grep -E -e '^ContentChecksum' show-output > previous-content-checksum.txt
 cd $test_tmpdir/checkout-test2

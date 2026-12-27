@@ -103,3 +103,42 @@ ot_ptr_array_find_with_equal_func (GPtrArray *haystack, gconstpointer needle, GE
 
   return FALSE;
 }
+
+/**
+ * ot_escape_control:
+ * @str: (nullable): A string from a commit, a tree or a remote
+ * @exceptions: (nullable): ASCII control characters to leave alone
+ *
+ * Make @str safe to print on a terminal: each byte of a control character
+ * (including newline, and the C1 range) or of invalid UTF-8 becomes `\xNN`.
+ * Everything else, including a backslash, is copied unchanged, so this is for
+ * display and can't be reversed.
+ *
+ * Returns: (transfer full) (nullable): The escaped string, or %NULL if @str is
+ */
+char *
+ot_escape_control (const char *str, const char *exceptions)
+{
+  if (str == NULL)
+    return NULL;
+
+  GString *buf = g_string_new (NULL);
+  while (*str)
+    {
+      const gunichar c = g_utf8_get_char_validated (str, -1);
+      const gboolean valid = c != (gunichar)-1 && c != (gunichar)-2;
+      const char *next = valid ? g_utf8_next_char (str) : str + 1;
+      const gboolean keep
+          = valid && (!g_unichar_iscntrl (c) || (exceptions && strchr (exceptions, *str)));
+
+      for (; str < next; str++)
+        {
+          if (keep)
+            g_string_append_c (buf, *str);
+          else
+            g_string_append_printf (buf, "\\x%02x", (guchar)*str);
+        }
+    }
+
+  return g_string_free (buf, FALSE);
+}
