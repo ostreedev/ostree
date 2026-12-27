@@ -104,13 +104,19 @@ dump_indented_lines (const gchar *data)
       pos = strchr (data, '\n');
       if (pos)
         {
-          g_print ("%s%.*s", indent, (int)(pos + 1 - data), data);
+          const gchar *eol = (pos > data && pos[-1] == '\r') ? pos - 1 : pos;
+          g_autofree char *line = g_strndup (data, eol - data);
+          g_autofree char *escaped = ot_escape_control (line, "\t");
+          g_print ("%s%s%.*s", indent, escaped, (int)(pos + 1 - eol), eol);
           data = pos + 1;
         }
       else
         {
           if (data[0] != '\0')
-            g_print ("%s%s\n", indent, data);
+            {
+              g_autofree char *escaped = ot_escape_control (data, "\t");
+              g_print ("%s%s\n", indent, escaped);
+            }
           break;
         }
     }
@@ -150,7 +156,8 @@ dump_commit (GVariant *variant, OstreeDumpFlags flags)
 
   if ((version = ot_admin_checksum_version (variant)))
     {
-      g_print ("Version: %s\n", version);
+      g_autofree char *escaped = ot_escape_control (version, NULL);
+      g_print ("Version: %s\n", escaped);
     }
 
   if (subject[0])
