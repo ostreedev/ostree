@@ -27,6 +27,7 @@ After=systemd-remount-fs.service
 Before=local-fs.target umount.target
 Before=systemd-random-seed.service plymouth-read-write.service systemd-journal-flush.service
 Before=systemd-tmpfiles-setup.service systemd-rfkill.service systemd-rfkill.socket
+Before=systemd-networkd-persistent-storage.service systemd-timesyncd.service
 
 [Service]
 Type=oneshot
