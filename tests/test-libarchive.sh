@@ -23,7 +23,7 @@ set -euo pipefail
 
 skip_without_ostree_feature libarchive
 
-echo "1..19"
+echo "1..21"
 
 setup_test_repository "bare"
 
@@ -276,3 +276,34 @@ $OSTREE checkout test-tar-utf8 utf8-checkout
 test "$(readlink utf8-checkout/usr/bin/𝜋thon)" = "python3"
 test "$(readlink utf8-checkout/usr/bin/𝜋-link)" = "𝜋thon"
 echo "ok tar commit with utf8 filenames in POSIX locale"
+
+# A hardlink target in an archive is attacker controlled just like an entry
+# pathname, so an invalid one has to come back as an error. Previously an
+# uplink was asserted against and a target naming the tree root reached
+# ostree_mutable_tree_walk() with no path components.
+cd ${test_tmpdir}
+rm -rf hardlink-test
+mkdir hardlink-test
+cd hardlink-test
+mkdir -p usr/bin
+echo contents > usr/bin/foo
+ln usr/bin/foo usr/bin/bar
+# flags=h restricts the rewrite to hard link targets; -P keeps tar from
+# sanitizing the result on the way out.
+tar -cPf ../hardlink-uplink.tar --transform='flags=h;s|.*|../../etc/passwd|' usr
+tar -cPf ../hardlink-root.tar --transform='flags=h;s|.*|/|' usr
+cd ..
+
+if $OSTREE commit -s "uplink hardlink" -b test-tar-hardlink \
+     --tar-autocreate-parents --tree=tar=hardlink-uplink.tar 2>err.txt; then
+    assert_not_reached "committed an archive with an uplink hardlink target"
+fi
+assert_file_has_content err.txt "Invalid hardlink target"
+echo "ok tar hardlink target with uplink"
+
+if $OSTREE commit -s "root hardlink" -b test-tar-hardlink \
+     --tar-autocreate-parents --tree=tar=hardlink-root.tar 2>err.txt; then
+    assert_not_reached "committed an archive with a root hardlink target"
+fi
+assert_file_has_content err.txt "Invalid hardlink target"
+echo "ok tar hardlink target naming the tree root"

@@ -323,6 +323,8 @@ aic_get_final_path (OstreeRepoArchiveImportContext *ctx, const char *path, GErro
     {
       struct stat stbuf;
       path = path_relative (path, error);
+      if (path == NULL)
+        return NULL;
       read_archive_entry_stat (ctx->entry, &stbuf);
       char *ret = ctx->opts->translate_pathname (ctx->repo, &stbuf, path,
                                                  ctx->opts->translate_pathname_user_data);
@@ -332,7 +334,10 @@ aic_get_final_path (OstreeRepoArchiveImportContext *ctx, const char *path, GErro
     }
   else if (ctx->opts->use_ostree_convention)
     return path_relative_ostree (path, error);
-  return g_strdup (path_relative (path, error));
+  path = path_relative (path, error);
+  if (path == NULL)
+    return NULL;
+  return g_strdup (path);
 }
 
 static inline char *
@@ -351,23 +356,30 @@ aic_get_final_entry_pathname (OstreeRepoArchiveImportContext *ctx, GError **erro
   return g_steal_pointer (&final);
 }
 
-static inline char *
-aic_get_final_entry_hardlink (OstreeRepoArchiveImportContext *ctx)
+/* Returns %TRUE and leaves @out_hardlink %NULL if this entry is not a hardlink.
+ * The target comes straight out of the archive, so it gets the same validation
+ * as an entry pathname; a target that relativizes to the empty string names the
+ * tree root, which is not a file we can link to and which the callers below
+ * cannot pass to ostree_mutable_tree_walk(). */
+static inline gboolean
+aic_get_final_entry_hardlink (OstreeRepoArchiveImportContext *ctx, char **out_hardlink,
+                              GError **error)
 {
-  GError *local_error = NULL;
+  *out_hardlink = NULL;
+
   const char *hardlink = archive_entry_hardlink (ctx->entry);
-  g_autofree char *final = NULL;
+  if (hardlink == NULL)
+    return TRUE;
 
-  if (hardlink != NULL)
-    {
-      final = aic_get_final_path (ctx, hardlink, &local_error);
+  g_autofree char *final = aic_get_final_path (ctx, hardlink, error);
+  if (final == NULL)
+    return glnx_prefix_error (error, "Invalid hardlink target \"%s\"", hardlink);
 
-      /* hardlinks always point to a preceding entry, so if there were an error
-       * it would have failed then */
-      g_assert_no_error (local_error);
-    }
+  if (final[0] == '\0')
+    return glnx_throw (error, "Invalid hardlink target \"%s\": not a file", hardlink);
 
-  return g_steal_pointer (&final);
+  *out_hardlink = g_steal_pointer (&final);
+  return TRUE;
 }
 
 static OstreeRepoCommitFilterResult
@@ -670,7 +682,9 @@ aic_handle_file (OstreeRepoArchiveImportContext *ctx, OstreeMutableTree *parent,
    * not, since we can't easily seek back to this position later on.
    * */
 
-  g_autofree char *hardlink = aic_get_final_entry_hardlink (ctx);
+  g_autofree char *hardlink = NULL;
+  if (!aic_get_final_entry_hardlink (ctx, &hardlink, error))
+    return FALSE;
   guint64 size = g_file_info_get_attribute_uint64 (fi, "standard::size");
 
   if (hardlink == NULL || size > 0)
