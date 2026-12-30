@@ -78,6 +78,8 @@ License along with this library. If not, see <https://www.gnu.org/licenses/>.
         </para>
 
 	<para>The format of those files depends on the signature mechanism; for `ed25519`, keys are stored in the <literal>base64</literal> encoding per line, while for `spki` they are stored in the PEM "PUBLIC KEY" encoding.</para>
+
+	<para>Missing or empty files are fine, but verification fails if a file with revoked keys exists and can't be read, or has an invalid entry.</para>
     </refsect1>
 
     <refsect1>
