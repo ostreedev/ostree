@@ -539,7 +539,8 @@ _load_pk_from_stream (OstreeSign *self, GInputStream *key_stream_in, gboolean tr
         ret = TRUE;
     }
 
-  if (!ret)
+  /* There is no error if the file is empty */
+  if (!ret && first_error != NULL)
     g_propagate_prefixed_error (error, g_steal_pointer (&first_error),
                                 "ed25519: unable to read from NULL key-data input stream: ");
 
