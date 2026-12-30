@@ -163,4 +163,29 @@ assert_file_has_content err.txt 'spki: Signature couldn.t be verified'
 rm -rf ${test_tmpdir}/{trusted,revoked}.spki.d
 tap_ok "verify spki revoking keys mechanism"
 
+# A list of revoked keys that can't be loaded must not be ignored
+cat "${SPKIPUBLICPEM}" > ${test_tmpdir}/trusted.spki
+touch ${test_tmpdir}/revoked.spki
+${CMD_PREFIX} ostree --repo=${test_tmpdir}/repo sign --verify --sign-type=spki --keys-dir=${test_tmpdir} ${COMMIT}
+echo ${PUBLIC} > ${test_tmpdir}/revoked.spki
+if ${CMD_PREFIX} ostree --repo=${test_tmpdir}/repo sign --verify --sign-type=spki --keys-dir=${test_tmpdir} ${COMMIT} 2>err.txt; then
+    fatal "verified with an invalid list of revoked keys"
+fi
+assert_file_has_content err.txt "Can't load the revoked keys"
+rm ${test_tmpdir}/revoked.spki
+mkdir ${test_tmpdir}/revoked.spki.d
+ln -s enoent ${test_tmpdir}/revoked.spki.d/missing
+if ${CMD_PREFIX} ostree --repo=${test_tmpdir}/repo sign --verify --sign-type=spki --keys-dir=${test_tmpdir} ${COMMIT} 2>err.txt; then
+    fatal "verified without a list of revoked keys"
+fi
+assert_file_has_content err.txt "Can't load the revoked keys"
+rm -rf ${test_tmpdir}/revoked.spki.d
+ln -s enoent ${test_tmpdir}/revoked.spki.d
+if ${CMD_PREFIX} ostree --repo=${test_tmpdir}/repo sign --verify --sign-type=spki --keys-dir=${test_tmpdir} ${COMMIT} 2>err.txt; then
+    fatal "verified without the directory of revoked keys"
+fi
+assert_file_has_content err.txt "Can't load the revoked keys"
+rm -rf ${test_tmpdir}/{trusted,revoked}.spki{,.d}
+tap_ok "spki revoked keys that can't be loaded"
+
 tap_end

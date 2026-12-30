@@ -548,9 +548,11 @@ ot_static_delta_builtin_apply_offline (int argc, char **argv, OstreeCommandInvoc
 
           if (!ostree_sign_load_pk (sign, options, error))
             {
-              /* If it fails to load system default public keys, consider there no signature engine
+              /* If it fails to load system default public keys, consider there no signature engine,
+               * but don't skip the verification because of an unusable list of revoked keys.
                */
-              if (!opt_keysdir && !opt_keysfilename)
+              if (!opt_keysdir && !opt_keysfilename
+                  && !g_error_matches (*error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA))
                 {
                   g_clear_error (error);
                   g_clear_object (&sign);

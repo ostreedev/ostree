@@ -60,23 +60,26 @@ ostree_blob_reader_base64_read_blob (OstreeBlobReader *self, GCancellable *cance
                                      GError **error)
 {
   gsize len = 0;
-  g_autoptr (GError) local_error = NULL;
-  g_autofree char *line
-      = g_data_input_stream_read_line (G_DATA_INPUT_STREAM (self), &len, cancellable, &local_error);
-  if (local_error != NULL)
-    {
-      g_propagate_error (error, g_steal_pointer (&local_error));
-      return NULL;
-    }
+  g_autofree char *line = NULL;
 
-  if (line == NULL)
-    return NULL;
-  else if (len == 0)
+  /* Skip empty lines, like the PEM reader */
+  do
     {
-      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
-                           "Invalid base64 blob format");
-      return NULL;
+      g_autoptr (GError) local_error = NULL;
+
+      g_free (line);
+      line = g_data_input_stream_read_line (G_DATA_INPUT_STREAM (self), &len, cancellable,
+                                            &local_error);
+      if (local_error != NULL)
+        {
+          g_propagate_error (error, g_steal_pointer (&local_error));
+          return NULL;
+        }
+
+      if (line == NULL)
+        return NULL;
     }
+  while (strspn (line, " \t\r") == len);
 
   gsize n_elements;
   g_base64_decode_inplace (line, &n_elements);

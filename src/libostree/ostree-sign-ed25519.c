@@ -528,7 +528,12 @@ _load_pk_from_stream (OstreeSign *self, GInputStream *key_stream_in, gboolean tr
       if (trusted)
         added = ostree_sign_ed25519_add_pk (self, pk, (first_error == NULL) ? &first_error : NULL);
       else
-        added = _ed25519_add_revoked (self, pk, (first_error == NULL) ? &first_error : NULL);
+        {
+          /* An entry skipped here would stay trusted */
+          if (!_ed25519_add_revoked (self, pk, error))
+            return FALSE;
+          added = TRUE;
+        }
 
       g_autofree gchar *pk_printable = g_variant_print (pk, FALSE);
       g_debug ("%s %s key: %s", added ? "Added" : "Invalid", trusted ? "public" : "revoked",
@@ -539,7 +544,12 @@ _load_pk_from_stream (OstreeSign *self, GInputStream *key_stream_in, gboolean tr
         ret = TRUE;
     }
 
-  if (!ret)
+  /* Nothing has to be revoked */
+  if (!trusted)
+    return TRUE;
+
+  /* There is no error if the file is empty */
+  if (!ret && first_error != NULL)
     g_propagate_prefixed_error (error, g_steal_pointer (&first_error),
                                 "ed25519: unable to read from NULL key-data input stream: ");
 
@@ -574,6 +584,14 @@ _load_pk_from_file (OstreeSign *self, const gchar *filename, gboolean trusted, G
     }
 
   return TRUE;
+}
+
+/* A dangling symlink is not missing */
+static gboolean
+path_is_missing (const char *path)
+{
+  struct stat stbuf;
+  return lstat (path, &stbuf) < 0 && errno == ENOENT;
 }
 
 static gboolean
@@ -612,10 +630,15 @@ _ed25519_load_pk (OstreeSign *self, GVariant *options, gboolean trusted, GError 
       g_ptr_array_add (ed25519_files, base_name);
 
       base_dir = g_strconcat (base_name, ".d", NULL);
-      dir = g_dir_open (base_dir, 0, error);
+      g_autoptr (GError) local_error = NULL;
+      dir = g_dir_open (base_dir, 0, &local_error);
       if (dir == NULL)
         {
-          g_clear_error (error);
+          if (!trusted && !path_is_missing (base_dir))
+            {
+              g_propagate_error (error, g_steal_pointer (&local_error));
+              return FALSE;
+            }
           continue;
         }
       const gchar *entry = NULL;
@@ -630,15 +653,28 @@ _ed25519_load_pk (OstreeSign *self, GVariant *options, gboolean trusted, GError 
   /* Scan all well-known files */
   for (gint i = 0; i < ed25519_files->len; i++)
     {
-      if (!_load_pk_from_file (self, (gchar *)g_ptr_array_index (ed25519_files, i), trusted, error))
+      const char *filename = g_ptr_array_index (ed25519_files, i);
+
+      /* The well-known files are optional */
+      if (!trusted && path_is_missing (filename))
+        continue;
+
+      if (!_load_pk_from_file (self, filename, trusted, error))
         {
           g_debug ("Problem with loading ed25519 %s keys from `%s`", trusted ? "public" : "revoked",
-                   (gchar *)g_ptr_array_index (ed25519_files, i));
+                   filename);
+          /* Ignoring this would keep trusting the keys revoked by the file */
+          if (!trusted)
+            return glnx_prefix_error (error, "%s", filename);
           g_clear_error (error);
         }
       else
         ret = TRUE;
     }
+
+  /* Nothing has to be revoked */
+  if (!trusted)
+    return TRUE;
 
   if (!ret && (error == NULL || *error == NULL))
     return glnx_throw (error, "signature: ed25519: no keys loaded");
@@ -668,16 +704,17 @@ ostree_sign_ed25519_load_pk (OstreeSign *self, GVariant *options, GError **error
   if (g_variant_lookup (options, "filename", "&s", &filename))
     return _load_pk_from_file (self, filename, TRUE, error);
 
+  /* Load revoked keys first, so that no trusted key is loaded if the list of
+   * revoked keys is unusable. It is fine if there are no revoked keys.
+   */
+  g_autoptr (GError) local_error = NULL;
+  if (!_ed25519_load_pk (self, options, FALSE, &local_error))
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Can't load the revoked keys: %s",
+                   local_error->message);
+      return FALSE;
+    }
+
   /* Load public keys from well-known directories and files */
-  if (!_ed25519_load_pk (self, options, TRUE, error))
-    return FALSE;
-
-  /* Load untrusted keys from well-known directories and files
-   * Ignore the failure from this function -- it is expected to have
-   * empty list of revoked keys.
-   * */
-  if (!_ed25519_load_pk (self, options, FALSE, error))
-    g_clear_error (error);
-
-  return TRUE;
+  return _ed25519_load_pk (self, options, TRUE, error);
 }

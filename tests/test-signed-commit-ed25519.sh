@@ -85,9 +85,10 @@ tap_ok "multiple signing "
 PUBKEYS="$(mktemp -p ${test_tmpdir} ed25519_XXXXXX.ed25519)"
 
 # Test if file contain no keys
-if ${CMD_PREFIX} ostree --repo=${test_tmpdir}/repo sign --verify --sign-type=ed25519 --keys-file=${PUBKEYS} ${COMMIT}; then
+if ${CMD_PREFIX} ostree --repo=${test_tmpdir}/repo sign --verify --sign-type=ed25519 --keys-file=${PUBKEYS} ${COMMIT} 2>err.txt; then
     exit 1
 fi
+assert_file_has_content err.txt 'no valid keys in file'
 
 # Test if have a problem with file object
 if ${CMD_PREFIX} ostree --repo=${test_tmpdir}/repo sign --verify --sign-type=ed25519 --keys-file=${test_tmpdir} ${COMMIT}; then
@@ -160,5 +161,41 @@ if ${CMD_PREFIX} ostree --repo=${test_tmpdir}/repo sign --verify --sign-type=ed2
 fi
 rm -rf ${test_tmpdir}/{trusted,revoked}.ed25519.d
 tap_ok "verify ed25519 revoking keys mechanism"
+
+# Empty lines don't end the list of keys
+(gen_ed25519_random_public; echo; echo ${PUBLIC}; echo) > ${test_tmpdir}/trusted.ed25519
+${CMD_PREFIX} ostree --repo=${test_tmpdir}/repo sign --verify --sign-type=ed25519 --keys-dir=${test_tmpdir} ${COMMIT}
+(gen_ed25519_random_public; echo; echo ${PUBLIC}; printf ' \r\n') > ${test_tmpdir}/revoked.ed25519
+if ${CMD_PREFIX} ostree --repo=${test_tmpdir}/repo sign --verify --sign-type=ed25519 --keys-dir=${test_tmpdir} ${COMMIT} 2>err.txt; then
+    fatal "verified with a key revoked after an empty line"
+fi
+assert_file_has_content err.txt 'ed25519: Signature couldn.t be verified'
+rm -f ${test_tmpdir}/{trusted,revoked}.ed25519
+tap_ok "ed25519 keys after an empty line"
+
+# A list of revoked keys that can't be loaded must not be ignored
+echo ${PUBLIC} > ${test_tmpdir}/trusted.ed25519
+touch ${test_tmpdir}/revoked.ed25519
+${CMD_PREFIX} ostree --repo=${test_tmpdir}/repo sign --verify --sign-type=ed25519 --keys-dir=${test_tmpdir} ${COMMIT}
+echo ${PUBLIC:0:40} > ${test_tmpdir}/revoked.ed25519
+if ${CMD_PREFIX} ostree --repo=${test_tmpdir}/repo sign --verify --sign-type=ed25519 --keys-dir=${test_tmpdir} ${COMMIT} 2>err.txt; then
+    fatal "verified with an invalid list of revoked keys"
+fi
+assert_file_has_content err.txt "Can't load the revoked keys"
+rm ${test_tmpdir}/revoked.ed25519
+mkdir ${test_tmpdir}/revoked.ed25519.d
+ln -s enoent ${test_tmpdir}/revoked.ed25519.d/missing
+if ${CMD_PREFIX} ostree --repo=${test_tmpdir}/repo sign --verify --sign-type=ed25519 --keys-dir=${test_tmpdir} ${COMMIT} 2>err.txt; then
+    fatal "verified without a list of revoked keys"
+fi
+assert_file_has_content err.txt "Can't load the revoked keys"
+rm -rf ${test_tmpdir}/revoked.ed25519.d
+ln -s enoent ${test_tmpdir}/revoked.ed25519.d
+if ${CMD_PREFIX} ostree --repo=${test_tmpdir}/repo sign --verify --sign-type=ed25519 --keys-dir=${test_tmpdir} ${COMMIT} 2>err.txt; then
+    fatal "verified without the directory of revoked keys"
+fi
+assert_file_has_content err.txt "Can't load the revoked keys"
+rm -rf ${test_tmpdir}/{trusted,revoked}.ed25519{,.d}
+tap_ok "ed25519 revoked keys that can't be loaded"
 
 tap_end
