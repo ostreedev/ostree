@@ -450,10 +450,33 @@ copy_modified_config_file (int orig_etc_fd, int modified_etc_fd, int new_etc_fd,
     {
       if (!S_ISDIR (modified_stbuf.st_mode))
         {
-          return g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
-                              "Modified config file newly defaults to directory '%s', cannot merge",
-                              path),
-                 FALSE;
+          struct stat orig_stbuf;
+          if (!glnx_fstatat_allow_noent (orig_etc_fd, path, &orig_stbuf, AT_SYMLINK_NOFOLLOW,
+                                         error))
+            return FALSE;
+          const gboolean was_dir = (errno == 0 && S_ISDIR (orig_stbuf.st_mode));
+          if (!was_dir || !(S_ISLNK (modified_stbuf.st_mode) || S_ISREG (modified_stbuf.st_mode)))
+            {
+              return g_set_error (
+                         error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                         "Modified config file newly defaults to directory '%s', cannot merge",
+                         path),
+                     FALSE;
+            }
+
+          /* The default was already a directory, and it was replaced locally.
+           * Don't recursively delete through a parent that the new commit
+           * turned into a symlink.
+           */
+          g_autofree char *parent = g_path_get_dirname (path);
+          g_autofree char *name = g_path_get_basename (path);
+          glnx_autofd int parent_dfd
+              = glnx_chaseat (new_etc_fd, parent,
+                              GLNX_CHASE_RESOLVE_NO_SYMLINKS | GLNX_CHASE_MUST_BE_DIRECTORY, error);
+          if (parent_dfd < 0)
+            return glnx_prefix_error (error, "Resolving %s in new /etc", parent);
+          if (!glnx_shutil_rm_rf_at (parent_dfd, name, cancellable, error))
+            return FALSE;
         }
       else
         {

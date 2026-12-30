@@ -146,4 +146,67 @@ rm ${newconfpath}
 
 tap_ok second
 
+# Replace default config directories, which the new commit still ships, with
+# a symlink and with a regular file
+cd "${test_tmpdir}/osdata"
+mkdir -p usr/etc/dir-to-{symlink,file}/subdir
+echo "a default file" | tee usr/etc/dir-to-{symlink,file}/subdir/conf
+${CMD_PREFIX} ostree --repo=${test_tmpdir}/testos-repo commit -b testos/buildmain/x86_64-runtime -s "Add default dirs"
+cd ${test_tmpdir}
+${CMD_PREFIX} ostree admin upgrade --os=testos
+rev=$(${CMD_PREFIX} ostree --repo=sysroot/ostree/repo rev-parse testos/buildmain/x86_64-runtime)
+etc=sysroot/ostree/deploy/testos/deploy/${rev}.0/etc
+rm -r ${etc}/dir-to-{symlink,file}
+ln -s ../var/myconfig ${etc}/dir-to-symlink
+echo "my config" > ${etc}/dir-to-file
+cd "${test_tmpdir}/osdata"
+echo "a new default file" | tee usr/etc/dir-to-{symlink,file}/newconf
+${CMD_PREFIX} ostree --repo=${test_tmpdir}/testos-repo commit -b testos/buildmain/x86_64-runtime -s "Add files to default dirs"
+cd ${test_tmpdir}
+${CMD_PREFIX} ostree admin upgrade --os=testos
+rev=$(${CMD_PREFIX} ostree --repo=sysroot/ostree/repo rev-parse testos/buildmain/x86_64-runtime)
+newroot=sysroot/ostree/deploy/testos/deploy/${rev}.0
+assert_symlink_has_content ${newroot}/etc/dir-to-symlink "^../var/myconfig$"
+assert_file_has_content ${newroot}/etc/dir-to-file "^my config$"
+assert_has_file ${newroot}/usr/etc/dir-to-symlink/newconf
+assert_has_file ${newroot}/usr/etc/dir-to-file/newconf
+
+# A fifo can't be merged, so it must not remove the default directory
+rm ${newroot}/etc/dir-to-file
+mkfifo ${newroot}/etc/dir-to-file
+if ${CMD_PREFIX} ostree admin deploy --os=testos testos:testos/buildmain/x86_64-runtime 2>err.txt; then
+    assert_not_reached "deploy should have failed"
+fi
+assert_file_has_content err.txt "newly defaults to directory 'dir-to-file'"
+rm ${newroot}/etc/dir-to-file
+
+# Never remove anything through a parent directory which became a symlink,
+# whether it leads out of the new /etc or not
+mkdir -p outside/subdir
+echo "untouched" > outside/subdir/conf
+cd "${test_tmpdir}/osdata"
+mkdir -p usr/etc/{dir-parent,dir-other}/subdir
+echo "a default file" | tee usr/etc/{dir-parent,dir-other}/subdir/conf
+${CMD_PREFIX} ostree --repo=${test_tmpdir}/testos-repo commit -b testos/buildmain/x86_64-runtime -s "Add nested default dirs"
+cd ${test_tmpdir}
+${CMD_PREFIX} ostree admin upgrade --os=testos
+rev=$(${CMD_PREFIX} ostree --repo=sysroot/ostree/repo rev-parse testos/buildmain/x86_64-runtime)
+etc=sysroot/ostree/deploy/testos/deploy/${rev}.0/etc
+rm -r ${etc}/dir-parent/subdir
+ln -s ../../var/myconfig ${etc}/dir-parent/subdir
+for target in ${test_tmpdir}/outside dir-other; do
+    cd "${test_tmpdir}/osdata"
+    rm -r usr/etc/dir-parent
+    ln -s ${target} usr/etc/dir-parent
+    ${CMD_PREFIX} ostree --repo=${test_tmpdir}/testos-repo commit -b testos/buildmain/x86_64-runtime -s "Replace parent dir with a symlink"
+    cd ${test_tmpdir}
+    if ${CMD_PREFIX} ostree admin upgrade --os=testos 2>err.txt; then
+        assert_not_reached "upgrade should have failed"
+    fi
+    assert_file_has_content err.txt "Resolving dir-parent in new /etc"
+done
+assert_file_has_content outside/subdir/conf "^untouched$"
+
+tap_ok replaced default directories
+
 tap_end
