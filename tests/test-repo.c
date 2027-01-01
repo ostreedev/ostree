@@ -547,6 +547,81 @@ test_repo_lock_multi_thread (Fixture *fixture, gconstpointer test_data)
   g_thread_join (thread2);
 }
 
+/* Helper: commit a single file under @branch and return its commit checksum. */
+static char *
+commit_test_file (OstreeRepo *repo, const char *branch, const char *parent, const char *contents)
+{
+  g_autoptr (GError) error = NULL;
+  g_auto (GLnxTmpDir) tmp = { 0 };
+  g_assert_true (glnx_mkdtemp ("test-commit-XXXXXX", 0700, &tmp, &error));
+  g_assert_no_error (error);
+  g_assert_true (glnx_file_replace_contents_at (tmp.fd, "file", (const guint8 *)contents,
+                                                strlen (contents), 0, NULL, &error));
+  g_assert_no_error (error);
+
+  g_assert_true (ostree_repo_prepare_transaction (repo, NULL, NULL, &error));
+  g_assert_no_error (error);
+
+  g_autoptr (OstreeMutableTree) mtree = ostree_mutable_tree_new ();
+  g_assert_true (ostree_repo_write_dfd_to_mtree (repo, tmp.fd, ".", mtree, NULL, NULL, &error));
+  g_assert_no_error (error);
+
+  g_autoptr (GFile) root = NULL;
+  g_assert_true (ostree_repo_write_mtree (repo, mtree, &root, NULL, &error));
+  g_assert_no_error (error);
+
+  g_autofree char *commit = NULL;
+  g_assert_true (ostree_repo_write_commit (repo, parent, NULL, NULL, NULL, OSTREE_REPO_FILE (root),
+                                           &commit, NULL, &error));
+  g_assert_no_error (error);
+
+  if (branch != NULL)
+    ostree_repo_transaction_set_ref (repo, NULL, branch, commit);
+
+  g_assert_true (ostree_repo_commit_transaction (repo, NULL, NULL, &error));
+  g_assert_no_error (error);
+
+  return g_steal_pointer (&commit);
+}
+
+static void
+test_repo_lock_static_delta_generate (Fixture *fixture, gconstpointer test_data)
+{
+  g_autoptr (GError) error = NULL;
+  g_autoptr (OstreeRepo) repo1 = ostree_repo_open_at (fixture->tmpdir.fd, ".", NULL, &error);
+  g_assert_no_error (error);
+  g_autoptr (OstreeRepo) repo2 = ostree_repo_open_at (fixture->tmpdir.fd, ".", NULL, &error);
+  g_assert_no_error (error);
+
+  g_autofree char *c1 = commit_test_file (repo1, "main", NULL, "v1\n");
+  g_autofree char *c2 = commit_test_file (repo1, "main", c1, "v2\n");
+
+  g_autoptr (GVariant) params = g_variant_ref_sink (g_variant_new ("a{sv}", NULL));
+
+  /* Must block/fail while another handle holds an exclusive lock (e.g. prune). */
+  g_assert_true (ostree_repo_lock_push (repo1, OSTREE_REPO_LOCK_EXCLUSIVE, NULL, &error));
+  g_assert_no_error (error);
+
+  g_assert_false (ostree_repo_static_delta_generate (
+      repo2, OSTREE_STATIC_DELTA_GENERATE_OPT_MAJOR, c1, c2, NULL, params, NULL, &error));
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK);
+  g_clear_error (&error);
+
+  g_assert_true (ostree_repo_lock_pop (repo1, OSTREE_REPO_LOCK_EXCLUSIVE, NULL, &error));
+  g_assert_no_error (error);
+
+  /* Must succeed concurrently with a shared lock (e.g. commit or sibling delta). */
+  g_assert_true (ostree_repo_lock_push (repo1, OSTREE_REPO_LOCK_SHARED, NULL, &error));
+  g_assert_no_error (error);
+
+  g_assert_true (ostree_repo_static_delta_generate (
+      repo2, OSTREE_STATIC_DELTA_GENERATE_OPT_MAJOR, c1, c2, NULL, params, NULL, &error));
+  g_assert_no_error (error);
+
+  g_assert_true (ostree_repo_lock_pop (repo1, OSTREE_REPO_LOCK_SHARED, NULL, &error));
+  g_assert_no_error (error);
+}
+
 /* Test that writing duplicate content objects within a single transaction does
  * not spuriously trigger the min-free-space check.
  */
@@ -1088,6 +1163,8 @@ main (int argc, char **argv)
               teardown);
   g_test_add ("/repo/lock/multi-thread", Fixture, NULL, lock_setup, test_repo_lock_multi_thread,
               teardown);
+  g_test_add ("/repo/lock/static-delta-generate", Fixture, NULL, lock_setup,
+              test_repo_lock_static_delta_generate, teardown);
 
   return g_test_run ();
 }
