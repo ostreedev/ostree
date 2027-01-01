@@ -653,6 +653,9 @@ gboolean
 ostree_sign_summary (OstreeSign *self, OstreeRepo *repo, GVariant *keys, GCancellable *cancellable,
                      GError **error)
 {
+  glnx_autofd int summary_lock_fd = -1;
+  if (!_ostree_repo_acquire_aux_lock (repo, ".summary.lock", &summary_lock_fd, cancellable, error))
+    return FALSE;
   return _ostree_sign_summary_at (self, repo, repo->repo_dir_fd, keys, cancellable, error);
 }
 

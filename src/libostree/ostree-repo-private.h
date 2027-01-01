@@ -122,6 +122,9 @@ typedef struct
   gboolean disable_auto_summary;
 } OstreeRepoTxn;
 
+#define _OSTREE_REPO_LOCK_DISABLED (-2)
+#define _OSTREE_REPO_LOCK_BLOCKING (-1)
+
 typedef struct
 {
   GMutex mutex;    /* All other members should only be accessed with this held */
@@ -260,6 +263,17 @@ struct OstreeRepo
 
   OstreeRepo *parent_repo;
 };
+
+static inline gboolean
+_ostree_repo_acquire_aux_lock (OstreeRepo *self, const char *lock_name, int *out_fd,
+                               GCancellable *cancellable, GError **error)
+{
+  *out_fd = -1;
+  if (!self->writable || self->lock_timeout_seconds == _OSTREE_REPO_LOCK_DISABLED)
+    return TRUE;
+  return ot_lock_file_at (self->repo_dir_fd, lock_name, self->lock_timeout_seconds, out_fd,
+                          cancellable, error);
+}
 
 typedef struct
 {

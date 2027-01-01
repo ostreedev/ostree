@@ -547,6 +547,299 @@ test_repo_lock_multi_thread (Fixture *fixture, gconstpointer test_data)
   g_thread_join (thread2);
 }
 
+/* Helper: commit a single file under @branch and return its commit checksum. */
+static char *
+commit_test_file (OstreeRepo *repo, const char *branch, const char *parent, const char *contents)
+{
+  g_autoptr (GError) error = NULL;
+  g_auto (GLnxTmpDir) tmp = { 0 };
+  g_assert_true (glnx_mkdtemp ("test-commit-XXXXXX", 0700, &tmp, &error));
+  g_assert_no_error (error);
+  g_assert_true (glnx_file_replace_contents_at (tmp.fd, "file", (const guint8 *)contents,
+                                                strlen (contents), 0, NULL, &error));
+  g_assert_no_error (error);
+
+  g_assert_true (ostree_repo_prepare_transaction (repo, NULL, NULL, &error));
+  g_assert_no_error (error);
+
+  g_autoptr (OstreeMutableTree) mtree = ostree_mutable_tree_new ();
+  g_assert_true (ostree_repo_write_dfd_to_mtree (repo, tmp.fd, ".", mtree, NULL, NULL, &error));
+  g_assert_no_error (error);
+
+  g_autoptr (GFile) root = NULL;
+  g_assert_true (ostree_repo_write_mtree (repo, mtree, &root, NULL, &error));
+  g_assert_no_error (error);
+
+  g_autofree char *commit = NULL;
+  g_assert_true (ostree_repo_write_commit (repo, parent, NULL, NULL, NULL, OSTREE_REPO_FILE (root),
+                                           &commit, NULL, &error));
+  g_assert_no_error (error);
+
+  if (branch != NULL)
+    ostree_repo_transaction_set_ref (repo, NULL, branch, commit);
+
+  g_assert_true (ostree_repo_commit_transaction (repo, NULL, NULL, &error));
+  g_assert_no_error (error);
+
+  return g_steal_pointer (&commit);
+}
+
+typedef struct
+{
+  int lock_fd;
+} DelayedUnlockArgs;
+
+static gpointer
+delayed_unlock_worker (gpointer user_data)
+{
+  DelayedUnlockArgs *args = user_data;
+  g_usleep (50 * 1000);
+  glnx_close_fd (&args->lock_fd);
+  return NULL;
+}
+
+static void
+test_repo_lock_summary_basic (Fixture *fixture, gconstpointer test_data)
+{
+  g_autoptr (GError) error = NULL;
+  g_autoptr (OstreeRepo) repo = ostree_repo_create_at (
+      fixture->tmpdir.fd, "repo", OSTREE_REPO_MODE_ARCHIVE, NULL, NULL, &error);
+  g_assert_no_error (error);
+
+  g_autofree char *csum = commit_test_file (repo, "main", NULL, "summary-basic\n");
+  g_assert_nonnull (csum);
+
+  /* Already-cancelled blocking acquisition must fail immediately. */
+  g_autoptr (GCancellable) cancelled = g_cancellable_new ();
+  g_cancellable_cancel (cancelled);
+  int cancelled_fd = -1;
+  g_assert_false (
+      ot_lock_file_at (repo->repo_dir_fd, ".summary.lock", -1, &cancelled_fd, cancelled, &error));
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+  g_assert_cmpint (cancelled_fd, ==, -1);
+  g_clear_error (&error);
+
+  /* Invalid lock timeout must set error rather than silently returning FALSE. */
+  g_assert_false (ot_lock_file_at (repo->repo_dir_fd, ".summary.lock", -5, &cancelled_fd, NULL,
+                                   &error));
+  g_assert_nonnull (error);
+  g_clear_error (&error);
+
+  /* Summary regeneration must succeed while another handle holds SHARED lock. */
+  g_autoptr (OstreeRepo) shared_holder
+      = ostree_repo_open_at (fixture->tmpdir.fd, "repo", NULL, &error);
+  g_assert_no_error (error);
+  g_assert_true (ostree_repo_lock_push (shared_holder, OSTREE_REPO_LOCK_SHARED, NULL, &error));
+  g_assert_no_error (error);
+  g_assert_true (ostree_repo_regenerate_summary (repo, NULL, NULL, &error));
+  g_assert_no_error (error);
+  g_assert_true (ostree_repo_lock_pop (shared_holder, OSTREE_REPO_LOCK_SHARED, NULL, &error));
+  g_assert_no_error (error);
+
+  /* Holding .summary.lock must block regenerate_summary() when timeout == 0. */
+  g_autoptr (OstreeRepo) nb_repo = ostree_repo_open_at (fixture->tmpdir.fd, "repo", NULL, &error);
+  g_assert_no_error (error);
+  g_autoptr (GKeyFile) nb_cfg = ostree_repo_copy_config (nb_repo);
+  g_key_file_set_integer (nb_cfg, "core", "lock-timeout-secs", 0);
+  g_assert_true (ostree_repo_write_config_and_reload (nb_repo, nb_cfg, &error));
+  g_assert_no_error (error);
+
+  glnx_autofd int sum_lock_fd = -1;
+  g_assert_true (ot_lock_file_at (repo->repo_dir_fd, ".summary.lock", 0, &sum_lock_fd, NULL,
+                                  &error));
+  g_assert_no_error (error);
+  g_assert_false (ostree_repo_regenerate_summary (nb_repo, NULL, NULL, &error));
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK);
+  g_clear_error (&error);
+
+  /* With timeout > 0, short backoff must acquire promptly after unlock. */
+  g_autoptr (OstreeRepo) timed_repo
+      = ostree_repo_open_at (fixture->tmpdir.fd, "repo", NULL, &error);
+  g_assert_no_error (error);
+  g_autoptr (GKeyFile) timed_cfg = ostree_repo_copy_config (timed_repo);
+  g_key_file_set_integer (timed_cfg, "core", "lock-timeout-secs", 2);
+  g_assert_true (ostree_repo_write_config_and_reload (timed_repo, timed_cfg, &error));
+  g_assert_no_error (error);
+
+  DelayedUnlockArgs uargs = { .lock_fd = g_steal_fd (&sum_lock_fd) };
+  GThread *unlocker = g_thread_new ("delayed-unlock", delayed_unlock_worker, &uargs);
+  gint64 t0 = g_get_monotonic_time ();
+  g_assert_true (ostree_repo_regenerate_summary (timed_repo, NULL, NULL, &error));
+  gint64 elapsed_ms = (g_get_monotonic_time () - t0) / 1000;
+  g_thread_join (unlocker);
+  g_assert_no_error (error);
+  g_assert_cmpint (elapsed_ms, <, 1000);
+}
+
+#ifndef OSTREE_DISABLE_GPGME
+/* Copy tests/gpghome fixtures into a private 0700 dir alongside repo/. */
+static char *
+copy_test_gpghome (Fixture *fixture)
+{
+  const char *srcdir = g_getenv ("G_TEST_SRCDIR");
+  g_autofree char *src = NULL;
+  if (srcdir != NULL)
+    {
+      src = g_build_filename (srcdir, "tests", "gpghome", NULL);
+      if (!g_file_test (src, G_FILE_TEST_IS_DIR))
+        {
+          g_free (src);
+          src = g_build_filename (srcdir, "gpghome", NULL);
+        }
+    }
+  else
+    {
+      src = g_build_filename ("tests", "gpghome", NULL);
+    }
+
+  if (!g_file_test (src, G_FILE_TEST_IS_DIR))
+    return NULL;
+
+  g_autofree char *dst = g_build_filename (fixture->tmpdir.path, "gpghome", NULL);
+  g_assert_cmpint (g_mkdir_with_parents (dst, 0700), ==, 0);
+
+  const char *files[] = { "secring.gpg", "trustdb.gpg", NULL };
+  for (guint i = 0; files[i] != NULL; i++)
+    {
+      g_autofree char *from = g_build_filename (src, files[i], NULL);
+      g_autofree char *to = g_build_filename (dst, files[i], NULL);
+      g_autofree char *data = NULL;
+      gsize len = 0;
+      g_autoptr (GError) error = NULL;
+      g_assert_true (g_file_get_contents (from, &data, &len, &error));
+      g_assert_no_error (error);
+      g_assert_true (g_file_set_contents (to, data, len, &error));
+      g_assert_no_error (error);
+    }
+
+  g_autofree char *pub_from = g_build_filename (src, "trusted", "pubring.gpg", NULL);
+  g_autofree char *pub_to = g_build_filename (dst, "pubring.gpg", NULL);
+  g_autofree char *data = NULL;
+  gsize len = 0;
+  g_autoptr (GError) error = NULL;
+  g_assert_true (g_file_get_contents (pub_from, &data, &len, &error));
+  g_assert_no_error (error);
+  g_assert_true (g_file_set_contents (pub_to, data, len, &error));
+  g_assert_no_error (error);
+
+  return g_steal_pointer (&dst);
+}
+
+static void
+kill_test_gpg_agent (const char *gpghome)
+{
+  char *argv[] = { "gpgconf", "--homedir", (char *)gpghome, "--kill", "gpg-agent", NULL };
+  (void)g_spawn_sync (NULL, argv, NULL,
+                      G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                      NULL, NULL, NULL, NULL, NULL, NULL);
+}
+
+typedef struct
+{
+  int repo_dfd;
+  const char *gpghome;
+  gboolean sign;
+  const char *tag;
+  guint max_iters;
+  GError *error;
+} SummaryRaceArgs;
+
+static gpointer
+summary_race_worker (gpointer user_data)
+{
+  SummaryRaceArgs *args = user_data;
+  g_autoptr (OstreeRepo) repo = ostree_repo_open_at (args->repo_dfd, "repo", NULL, &args->error);
+  if (repo == NULL)
+    return NULL;
+
+  const char *key1[] = { "7FCA23D8472CDAFA", NULL };
+  const char *key2[] = { "D8228CFECA950D41", NULL };
+  const char **keys = args->sign ? key1 : key2;
+  for (guint i = 0; args->error == NULL; i++)
+    {
+      if (args->max_iters > 0 && i >= args->max_iters)
+        break;
+
+      g_autofree char *iter_tag = g_strdup_printf ("%s-%u", args->tag, i);
+      g_autoptr (GVariant) meta
+          = g_variant_ref_sink (g_variant_new_parsed ("{'test.tag': <%s>}", iter_tag));
+      g_autoptr (GVariant) opts = g_variant_ref_sink (g_variant_new_parsed (
+          "{'gpg-key-ids': <%^as>, 'gpg-homedir': <%s>}", keys, args->gpghome));
+      ostree_repo_regenerate_metadata (repo, meta, opts, NULL, &args->error);
+    }
+
+  return NULL;
+}
+
+static void
+test_repo_lock_summary_concurrent (Fixture *fixture, gconstpointer test_data)
+{
+  g_autofree char *gpghome = copy_test_gpghome (fixture);
+  if (gpghome == NULL)
+    {
+      g_test_skip ("tests/gpghome fixtures not available");
+      return;
+    }
+
+  g_autoptr (GError) error = NULL;
+  g_autoptr (OstreeRepo) repo = ostree_repo_create_at (
+      fixture->tmpdir.fd, "repo", OSTREE_REPO_MODE_ARCHIVE, NULL, NULL, &error);
+  g_assert_no_error (error);
+
+  g_autofree char *csum = commit_test_file (repo, "main", NULL, "summary-race\n");
+  g_assert_nonnull (csum);
+  g_autoptr (GFile) keyring_dir = g_file_new_for_path (gpghome);
+
+  gboolean found_mismatch = FALSE;
+  for (guint round = 0; round < 30; round++)
+    {
+      SummaryRaceArgs a = { fixture->tmpdir.fd, gpghome, TRUE, "a", 1, NULL };
+      SummaryRaceArgs b = { fixture->tmpdir.fd, gpghome, FALSE, "b", 1, NULL };
+
+      GThread *ta = g_thread_new ("summary-a", summary_race_worker, &a);
+      GThread *tb = g_thread_new ("summary-b", summary_race_worker, &b);
+      g_thread_join (ta);
+      g_thread_join (tb);
+
+      g_assert_no_error (a.error);
+      g_assert_no_error (b.error);
+
+      glnx_autofd int sig_fd = -1;
+      g_assert_true (glnx_openat_rdonly (repo->repo_dir_fd, "summary.sig", TRUE, &sig_fd, &error));
+      g_assert_no_error (error);
+      g_autoptr (GBytes) sig_bytes = glnx_fd_readall_bytes (sig_fd, NULL, &error);
+      g_assert_no_error (error);
+      glnx_autofd int sum_fd = -1;
+      g_assert_true (glnx_openat_rdonly (repo->repo_dir_fd, "summary", TRUE, &sum_fd, &error));
+      g_assert_no_error (error);
+      g_autoptr (GBytes) sum_bytes = glnx_fd_readall_bytes (sum_fd, NULL, &error);
+      g_assert_no_error (error);
+
+      g_autoptr (GVariant) sig_variant = g_variant_ref_sink (
+          g_variant_new_from_bytes (OSTREE_SUMMARY_SIG_GVARIANT_FORMAT, sig_bytes, FALSE));
+      g_autoptr (GVariant) gpgsigs
+          = g_variant_lookup_value (sig_variant, "ostree.gpgsigs", G_VARIANT_TYPE ("aay"));
+      g_assert_nonnull (gpgsigs);
+      g_assert_cmpuint (g_variant_n_children (gpgsigs), >, 0);
+      g_autoptr (GVariant) first_sig = g_variant_get_child_value (gpgsigs, 0);
+      g_autoptr (GBytes) raw_sig = g_variant_get_data_as_bytes (first_sig);
+      g_autoptr (GError) verify_error = NULL;
+      g_autoptr (OstreeGpgVerifyResult) res = ostree_repo_gpg_verify_data (
+          repo, NULL, sum_bytes, raw_sig, keyring_dir, NULL, NULL, &verify_error);
+      if (res == NULL || ostree_gpg_verify_result_count_valid (res) == 0)
+        {
+          found_mismatch = TRUE;
+          g_test_message ("Round %u: summary/summary.sig mismatch: %s", round,
+                          verify_error ? verify_error->message : "0 valid signatures");
+          break;
+        }
+    }
+
+  kill_test_gpg_agent (gpghome);
+  g_assert_false (found_mismatch);
+}
+#endif
+
 /* Test that writing duplicate content objects within a single transaction does
  * not spuriously trigger the min-free-space check.
  */
@@ -1088,6 +1381,12 @@ main (int argc, char **argv)
               teardown);
   g_test_add ("/repo/lock/multi-thread", Fixture, NULL, lock_setup, test_repo_lock_multi_thread,
               teardown);
+  g_test_add ("/repo/lock/summary-basic", Fixture, NULL, setup, test_repo_lock_summary_basic,
+              teardown);
+#ifndef OSTREE_DISABLE_GPGME
+  g_test_add ("/repo/lock/summary-concurrent", Fixture, NULL, setup,
+              test_repo_lock_summary_concurrent, teardown);
+#endif
 
   return g_test_run ();
 }

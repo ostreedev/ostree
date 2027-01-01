@@ -51,9 +51,6 @@
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
 
-#define REPO_LOCK_DISABLED (-2)
-#define REPO_LOCK_BLOCKING (-1)
-
 /* ABI Size checks for ostree-repo.h, only for LP64 systems;
  * https://en.wikipedia.org/wiki/64-bit_computing#64-bit_data_models
  *
@@ -202,6 +199,13 @@ G_DEFINE_TYPE (OstreeRepo, ostree_repo, G_TYPE_OBJECT)
  * upgrading or downgrading the lock (changing to/from unlocked, pushing
  * exclusive on shared or popping exclusive to shared) are actual locking
  * operations performed.
+ *
+ * Auxiliary per-operation locks (always acquired in this strict DAG order to
+ * prevent deadlocks and avoid upgrading the main ".lock"):
+ *   ".lock" (M) -> ".summary.lock" (S) -> { ".config.lock" (C), ".gpg-sign.lock" (G) }
+ *
+ * ".summary.lock" serializes summary and summary.sig generation/publication
+ * while keeping ".lock" shared so concurrent commits are not blocked.
  */
 
 typedef struct
@@ -478,10 +482,10 @@ ostree_repo_lock_push (OstreeRepo *self, OstreeRepoLockType lock_type, GCancella
   if (!self->writable)
     return TRUE;
 
-  g_assert (self->lock_timeout_seconds >= REPO_LOCK_DISABLED);
-  if (self->lock_timeout_seconds == REPO_LOCK_DISABLED)
+  g_assert (self->lock_timeout_seconds >= _OSTREE_REPO_LOCK_DISABLED);
+  if (self->lock_timeout_seconds == _OSTREE_REPO_LOCK_DISABLED)
     return TRUE; /* No locking */
-  else if (self->lock_timeout_seconds == REPO_LOCK_BLOCKING)
+  else if (self->lock_timeout_seconds == _OSTREE_REPO_LOCK_BLOCKING)
     {
       g_debug ("Pushing lock blocking");
       return push_repo_lock (self, lock_type, TRUE, error);
@@ -567,10 +571,10 @@ ostree_repo_lock_pop (OstreeRepo *self, OstreeRepoLockType lock_type, GCancellab
   if (!self->writable)
     return TRUE;
 
-  g_assert (self->lock_timeout_seconds >= REPO_LOCK_DISABLED);
-  if (self->lock_timeout_seconds == REPO_LOCK_DISABLED)
+  g_assert (self->lock_timeout_seconds >= _OSTREE_REPO_LOCK_DISABLED);
+  if (self->lock_timeout_seconds == _OSTREE_REPO_LOCK_DISABLED)
     return TRUE;
-  else if (self->lock_timeout_seconds == REPO_LOCK_BLOCKING)
+  else if (self->lock_timeout_seconds == _OSTREE_REPO_LOCK_BLOCKING)
     {
       g_debug ("Popping lock blocking");
       return pop_repo_lock (self, lock_type, TRUE, error);
@@ -3150,7 +3154,7 @@ reload_core_config (OstreeRepo *self, GCancellable *cancellable, GError **error)
       return FALSE;
     if (!locking)
       {
-        self->lock_timeout_seconds = REPO_LOCK_DISABLED;
+        self->lock_timeout_seconds = _OSTREE_REPO_LOCK_DISABLED;
       }
     else
       {
@@ -5420,6 +5424,9 @@ ostree_repo_add_gpg_signature_summary (OstreeRepo *self, const gchar **key_id, c
                                        GCancellable *cancellable, GError **error)
 {
 #ifndef OSTREE_DISABLE_GPGME
+  glnx_autofd int summary_lock_fd = -1;
+  if (!_ostree_repo_acquire_aux_lock (self, ".summary.lock", &summary_lock_fd, cancellable, error))
+    return FALSE;
   return _ostree_repo_add_gpg_signature_summary_at (self, self->repo_dir_fd, key_id, homedir,
                                                     cancellable, error);
 #else
@@ -5960,6 +5967,12 @@ regenerate_metadata (OstreeRepo *self, gboolean do_metadata_commit, GVariant *ad
 
   lock = ostree_repo_auto_lock_push (self, OSTREE_REPO_LOCK_SHARED, cancellable, error);
   if (!lock)
+    return FALSE;
+
+  /* Keep the main repo lock shared so concurrent commits proceed, while
+   * serializing summary + summary.sig generation and publication. */
+  glnx_autofd int summary_lock_fd = -1;
+  if (!_ostree_repo_acquire_aux_lock (self, ".summary.lock", &summary_lock_fd, cancellable, error))
     return FALSE;
 
   /* Parse options vardict. */
