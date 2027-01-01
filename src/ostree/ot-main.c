@@ -30,6 +30,7 @@
 #include <sys/mount.h>
 #include <sys/statvfs.h>
 
+#include "ostree-repo-private.h"
 #include "ostree.h"
 #include "ot-admin-functions.h"
 #include "otutil.h"
@@ -696,6 +697,10 @@ ostree_print_gpg_verify_result (OstreeGpgVerifyResult *result)
 gboolean
 ot_enable_tombstone_commits (OstreeRepo *repo, GError **error)
 {
+  glnx_autofd int config_lock_fd = -1;
+  if (!_ostree_repo_lock_config_and_reload (repo, &config_lock_fd, NULL, error))
+    return FALSE;
+
   gboolean tombstone_commits = FALSE;
   GKeyFile *config = ostree_repo_get_config (repo);
 

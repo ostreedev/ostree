@@ -22,6 +22,7 @@
 #include "config.h"
 
 #include "ostree-core-private.h"
+#include "ostree-repo-private.h"
 #include "ostree.h"
 #include "ot-builtins.h"
 #include "otutil.h"
@@ -73,6 +74,10 @@ delete_signatures (OstreeRepo *repo, const char *commit_checksum, const char *co
    *
    *     OTOH, would this really be a useful addition to libostree?
    */
+
+  glnx_autofd int gpg_lock_fd = -1;
+  if (!_ostree_repo_acquire_aux_lock (repo, ".gpg-sign.lock", &gpg_lock_fd, cancellable, error))
+    goto out;
 
   if (!ostree_repo_read_commit_detached_metadata (repo, commit_checksum, &old_metadata, cancellable,
                                                   error))

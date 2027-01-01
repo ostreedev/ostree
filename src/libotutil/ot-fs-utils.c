@@ -21,10 +21,13 @@
 
 #include "libglnx.h"
 #include "ot-fs-utils.h"
+#include <fcntl.h>
 #include <gio/gunixinputstream.h>
 #include <gio/gunixoutputstream.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/xattr.h>
+#include <unistd.h>
 
 /* Convert a fd-relative path to a GFile* - use
  * for legacy code.
@@ -313,4 +316,97 @@ ot_get_dir_size (int dfd, const char *path, guint64 blocksize, guint64 *out_size
     }
 
   return TRUE;
+}
+
+static int
+try_exclusive_lock (int fd, gboolean blocking)
+{
+  int res;
+
+#ifdef F_OFD_SETLK
+  struct flock fl = {
+    .l_type = F_WRLCK,
+    .l_whence = SEEK_SET,
+    .l_start = 0,
+    .l_len = 0,
+  };
+
+  res = TEMP_FAILURE_RETRY (fcntl (fd, blocking ? F_OFD_SETLKW : F_OFD_SETLK, &fl));
+#else
+  res = -1;
+  errno = EINVAL;
+#endif
+
+  if (res < 0 && errno == EINVAL)
+    res = TEMP_FAILURE_RETRY (flock (fd, blocking ? LOCK_EX : (LOCK_EX | LOCK_NB)));
+
+  return res;
+}
+
+/* Acquire an exclusive advisory lock on @lock_name relative to @dfd, honoring
+ * @lock_timeout_seconds (-1 = blocking, >= 0 = non-blocking retry timeout in
+ * seconds). Close the returned fd to release the lock. */
+gboolean
+ot_lock_file_at (int dfd, const char *lock_name, gint lock_timeout_seconds, int *out_fd,
+                 GCancellable *cancellable, GError **error)
+{
+  g_return_val_if_fail (lock_name != NULL, FALSE);
+  g_return_val_if_fail (out_fd != NULL, FALSE);
+
+  *out_fd = -1;
+  if (lock_timeout_seconds < -1)
+    return glnx_throw (error, "Invalid lock timeout %d seconds for %s", lock_timeout_seconds,
+                       lock_name);
+
+  if (g_cancellable_set_error_if_cancelled (cancellable, error))
+    return FALSE;
+
+  glnx_autofd int fd = TEMP_FAILURE_RETRY (
+      openat (dfd, lock_name, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NOCTTY, 0660));
+  if (fd < 0)
+    return glnx_throw_errno_prefix (error, "Opening lock file %s failed", lock_name);
+
+  if (lock_timeout_seconds == -1)
+    {
+      if (try_exclusive_lock (fd, TRUE) < 0)
+        return glnx_throw_errno_prefix (error, "Locking %s failed", lock_name);
+      *out_fd = g_steal_fd (&fd);
+      return TRUE;
+    }
+
+  const gint64 deadline = g_get_monotonic_time () + (gint64)lock_timeout_seconds * G_USEC_PER_SEC;
+  gint64 backoff_us = 10 * 1000;
+  const gint64 max_backoff_us = 250 * 1000;
+
+  for (;;)
+    {
+      if (g_cancellable_set_error_if_cancelled (cancellable, error))
+        return FALSE;
+
+      if (try_exclusive_lock (fd, FALSE) == 0)
+        {
+          *out_fd = g_steal_fd (&fd);
+          return TRUE;
+        }
+
+      int errsv = errno;
+      if (errsv != EAGAIN && errsv != EWOULDBLOCK && errsv != EACCES)
+        {
+          errno = errsv;
+          return glnx_throw_errno_prefix (error, "Locking %s failed", lock_name);
+        }
+
+      gint64 now = g_get_monotonic_time ();
+      if (now >= deadline)
+        {
+          g_set_error (error, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK,
+                       "Could not acquire lock %s within %d seconds", lock_name,
+                       lock_timeout_seconds);
+          return FALSE;
+        }
+
+      gint64 wait_us = MIN (backoff_us, deadline - now);
+      g_usleep ((gulong)wait_us);
+      backoff_us = MIN (backoff_us * 2, max_backoff_us);
+    }
 }
