@@ -84,6 +84,11 @@ is a Linux distribution for embedded systems that updates via OSTree images
 delivered via [Uptane](https://uptane.github.io/) and
 [aktualizr](https://github.com/uptane/aktualizr/).
 
+[matrixOS](https://matrixos.org/) is a Gentoo-based Linux distribution that
+uses libostree for its host system and atomic upgrades alongside Flatpak. See
+the [matrixOS repository](https://github.com/lxnay/matrixos) for its build
+pipeline and tooling.
+
 ## Distribution build tools
 
 [meta-updater](https://github.com/advancedtelematic/meta-updater) is
