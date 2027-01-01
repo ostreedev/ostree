@@ -477,6 +477,10 @@ ostree_sign_commit (OstreeSign *self, OstreeRepo *repo, const gchar *commit_chec
   g_autoptr (GVariant) old_metadata = NULL;
   g_autoptr (GVariant) new_metadata = NULL;
 
+  glnx_autofd int gpg_lock_fd = -1;
+  if (!_ostree_repo_acquire_aux_lock (repo, ".gpg-sign.lock", &gpg_lock_fd, cancellable, error))
+    return FALSE;
+
   if (!ostree_repo_load_variant (repo, OSTREE_OBJECT_TYPE_COMMIT, commit_checksum, &commit_variant,
                                  error))
     return glnx_prefix_error (error, "Failed to read commit");

@@ -5217,12 +5217,16 @@ ostree_repo_append_gpg_signature (OstreeRepo *self, const gchar *commit_checksum
                                   GBytes *signature_bytes, GCancellable *cancellable,
                                   GError **error)
 {
+#ifndef OSTREE_DISABLE_GPGME
+  glnx_autofd int gpg_lock_fd = -1;
+  if (!_ostree_repo_acquire_aux_lock (self, ".gpg-sign.lock", &gpg_lock_fd, cancellable, error))
+    return FALSE;
+
   g_autoptr (GVariant) metadata = NULL;
   if (!ostree_repo_read_commit_detached_metadata (self, commit_checksum, &metadata, cancellable,
                                                   error))
     return FALSE;
 
-#ifndef OSTREE_DISABLE_GPGME
   g_autoptr (GVariant) new_metadata
       = _ostree_detached_metadata_append_gpg_sig (metadata, signature_bytes);
 
@@ -5237,9 +5241,10 @@ ostree_repo_append_gpg_signature (OstreeRepo *self, const gchar *commit_checksum
 }
 
 #ifndef OSTREE_DISABLE_GPGME
+/* Caller must hold .gpg-sign.lock via _ostree_repo_acquire_aux_lock(). */
 static gboolean
-sign_data (OstreeRepo *self, GBytes *input_data, const gchar *key_id, const gchar *homedir,
-           GBytes **out_signature, GCancellable *cancellable, GError **error)
+sign_data_locked (OstreeRepo *self, GBytes *input_data, const gchar *key_id, const gchar *homedir,
+                  GBytes **out_signature, GCancellable *cancellable, GError **error)
 {
   g_auto (GLnxTmpfile) tmpf = {
     0,
@@ -5318,6 +5323,10 @@ ostree_repo_sign_commit (OstreeRepo *self, const gchar *commit_checksum, const g
 
   g_assert (key_id != NULL && ot_validate_gpg_key_id (key_id, NULL));
 
+  glnx_autofd int gpg_lock_fd = -1;
+  if (!_ostree_repo_acquire_aux_lock (self, ".gpg-sign.lock", &gpg_lock_fd, cancellable, error))
+    return FALSE;
+
   g_autoptr (GVariant) commit_variant = NULL;
   if (!ostree_repo_load_variant (self, OSTREE_OBJECT_TYPE_COMMIT, commit_checksum, &commit_variant,
                                  error))
@@ -5358,7 +5367,7 @@ ostree_repo_sign_commit (OstreeRepo *self, const gchar *commit_checksum, const g
       return FALSE;
     }
 
-  if (!sign_data (self, commit_data, key_id, homedir, &signature, cancellable, error))
+  if (!sign_data_locked (self, commit_data, key_id, homedir, &signature, cancellable, error))
     return FALSE;
 
   g_autoptr (GVariant) new_metadata
@@ -5403,6 +5412,10 @@ _ostree_repo_add_gpg_signature_summary_at (OstreeRepo *self, int dir_fd, const g
                                            GError **error)
 {
 #ifndef OSTREE_DISABLE_GPGME
+  glnx_autofd int gpg_lock_fd = -1;
+  if (!_ostree_repo_acquire_aux_lock (self, ".gpg-sign.lock", &gpg_lock_fd, cancellable, error))
+    return FALSE;
+
   glnx_autofd int fd = -1;
   if (!glnx_openat_rdonly (dir_fd, "summary", TRUE, &fd, error))
     return FALSE;
@@ -5425,7 +5438,8 @@ _ostree_repo_add_gpg_signature_summary_at (OstreeRepo *self, int dir_fd, const g
   for (guint i = 0; key_id[i]; i++)
     {
       g_autoptr (GBytes) signature_data = NULL;
-      if (!sign_data (self, summary_data, key_id[i], homedir, &signature_data, cancellable, error))
+      if (!sign_data_locked (self, summary_data, key_id[i], homedir, &signature_data, cancellable,
+                             error))
         return FALSE;
 
       g_autoptr (GVariant) old_metadata = g_steal_pointer (&metadata);
@@ -5505,10 +5519,14 @@ ostree_repo_gpg_sign_data (OstreeRepo *self, GBytes *data, GBytes *old_signature
     metadata = g_variant_ref_sink (g_variant_new_from_bytes (
         G_VARIANT_TYPE (OSTREE_SUMMARY_SIG_GVARIANT_STRING), old_signatures, FALSE));
 
+  glnx_autofd int gpg_lock_fd = -1;
+  if (!_ostree_repo_acquire_aux_lock (self, ".gpg-sign.lock", &gpg_lock_fd, cancellable, error))
+    return FALSE;
+
   for (guint i = 0; key_id[i]; i++)
     {
       g_autoptr (GBytes) signature_data = NULL;
-      if (!sign_data (self, data, key_id[i], homedir, &signature_data, cancellable, error))
+      if (!sign_data_locked (self, data, key_id[i], homedir, &signature_data, cancellable, error))
         return FALSE;
 
       g_autoptr (GVariant) old_metadata = g_steal_pointer (&metadata);

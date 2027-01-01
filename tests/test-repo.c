@@ -911,6 +911,75 @@ test_repo_lock_config_concurrent (Fixture *fixture, gconstpointer test_data)
   g_assert_no_error (error);
 }
 
+#ifndef OSTREE_DISABLE_GPGME
+typedef struct
+{
+  int repo_dfd;
+  const char *commit;
+  const char *key_id;
+  const char *gpghome;
+  GError *error;
+} GpgSignRaceArgs;
+
+static gpointer
+gpg_sign_race_worker (gpointer user_data)
+{
+  GpgSignRaceArgs *args = user_data;
+  g_autoptr (OstreeRepo) repo = ostree_repo_open_at (args->repo_dfd, "repo", NULL, &args->error);
+  if (repo == NULL)
+    return NULL;
+
+  ostree_repo_sign_commit (repo, args->commit, args->key_id, args->gpghome, NULL, &args->error);
+  return NULL;
+}
+
+static void
+test_repo_lock_gpg_sign_commit_concurrent (Fixture *fixture, gconstpointer test_data)
+{
+  g_autofree char *gpghome = copy_test_gpghome (fixture);
+  if (gpghome == NULL)
+    {
+      g_test_skip ("tests/gpghome fixtures not available");
+      return;
+    }
+
+  g_autoptr (GError) error = NULL;
+  g_autoptr (OstreeRepo) repo = ostree_repo_create_at (
+      fixture->tmpdir.fd, "repo", OSTREE_REPO_MODE_ARCHIVE, NULL, NULL, &error);
+  g_assert_no_error (error);
+
+  g_autofree char *csum = commit_test_file (repo, "main", NULL, "gpg-sign-race\n");
+
+  const char *keys[3] = { "7FCA23D8472CDAFA", "D8228CFECA950D41", "0D15FAE7DF444D67" };
+  GpgSignRaceArgs args[3] = { 0 };
+  GThread *threads[3];
+
+  for (guint i = 0; i < G_N_ELEMENTS (keys); i++)
+    {
+      args[i].repo_dfd = fixture->tmpdir.fd;
+      args[i].commit = csum;
+      args[i].key_id = keys[i];
+      args[i].gpghome = gpghome;
+      threads[i] = g_thread_new ("gpg-sign-race", gpg_sign_race_worker, &args[i]);
+    }
+  for (guint i = 0; i < G_N_ELEMENTS (keys); i++)
+    {
+      g_thread_join (threads[i]);
+      g_assert_no_error (args[i].error);
+    }
+
+  g_autoptr (GFile) keyring_dir = g_file_new_for_path (gpghome);
+  g_autoptr (OstreeGpgVerifyResult) res
+      = ostree_repo_verify_commit_ext (repo, csum, keyring_dir, NULL, NULL, &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (res);
+  g_assert_cmpuint (ostree_gpg_verify_result_count_valid (res), ==, G_N_ELEMENTS (keys));
+  for (guint i = 0; i < G_N_ELEMENTS (keys); i++)
+    g_assert_true (ostree_gpg_verify_result_lookup (res, keys[i], NULL));
+  kill_test_gpg_agent (gpghome);
+}
+#endif
+
 /* Test that writing duplicate content objects within a single transaction does
  * not spuriously trigger the min-free-space check.
  */
@@ -1460,6 +1529,10 @@ main (int argc, char **argv)
 #endif
   g_test_add ("/repo/lock/config-concurrent", Fixture, NULL, setup,
               test_repo_lock_config_concurrent, teardown);
+#ifndef OSTREE_DISABLE_GPGME
+  g_test_add ("/repo/lock/gpg-sign-commit-concurrent", Fixture, NULL, setup,
+              test_repo_lock_gpg_sign_commit_concurrent, teardown);
+#endif
 
   return g_test_run ();
 }
