@@ -1324,10 +1324,35 @@ ostree_repo_static_delta_reindex (OstreeRepo *repo, OstreeStaticDeltaIndexFlags 
 
   if (!opt_indexed_deltas)
     {
-      g_autoptr (GKeyFile) config = ostree_repo_copy_config (repo);
-      g_key_file_set_boolean (config, "core", "indexed-deltas", TRUE);
-      if (!ostree_repo_write_config (repo, config, error))
+      glnx_autofd int config_lock_fd = -1;
+      if (!_ostree_repo_acquire_aux_lock (repo, ".config.lock", &config_lock_fd, cancellable,
+                                          error))
         return FALSE;
+      /* Read config into a local GKeyFile instead of calling
+       * ostree_repo_reload_config() so in-memory repo state is preserved while
+       * OSTREE_REPO_LOCK_SHARED is held. */
+      gsize len = 0;
+      g_autofree char *contents
+          = glnx_file_get_contents_utf8_at (repo->repo_dir_fd, "config", &len, cancellable, error);
+      if (!contents)
+        return FALSE;
+      g_autoptr (GKeyFile) config = g_key_file_new ();
+      if (!g_key_file_load_from_data (config, contents, len, 0, error))
+        return FALSE;
+      if (!ot_keyfile_get_boolean_with_default (config, "core", "indexed-deltas", FALSE,
+                                                &opt_indexed_deltas, error))
+        return FALSE;
+      if (!opt_indexed_deltas)
+        {
+          g_key_file_set_boolean (config, "core", "indexed-deltas", TRUE);
+          if (!ostree_repo_write_config (repo, config, error))
+            return FALSE;
+        }
+      else
+        {
+          /* Refresh cached flag so repeated reindex() calls skip re-locking. */
+          g_key_file_set_boolean (repo->config, "core", "indexed-deltas", TRUE);
+        }
     }
 
   deltas_to_commit_ht = g_hash_table_new_full (g_str_hash, g_str_equal, g_free,

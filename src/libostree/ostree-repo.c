@@ -1704,16 +1704,10 @@ keyfile_set_from_vardict (GKeyFile *keyfile, const char *section, GVariant *vard
 }
 
 static gboolean
-impl_repo_remote_add (OstreeRepo *self, GFile *sysroot, gboolean if_not_exists, const char *name,
-                      const char *url, GVariant *options, GCancellable *cancellable, GError **error)
+impl_repo_remote_add_locked (OstreeRepo *self, GFile *sysroot, gboolean if_not_exists,
+                             const char *name, const char *url, GVariant *options,
+                             GCancellable *cancellable, GError **error)
 {
-  g_return_val_if_fail (name != NULL, FALSE);
-  g_return_val_if_fail (options == NULL || g_variant_is_of_type (options, G_VARIANT_TYPE ("a{sv}")),
-                        FALSE);
-
-  if (!ostree_validate_remote_name (name, error))
-    return FALSE;
-
   g_autoptr (OstreeRemote) remote = _ostree_repo_get_remote (self, name, NULL);
   if (remote != NULL && if_not_exists)
     {
@@ -1791,6 +1785,27 @@ impl_repo_remote_add (OstreeRepo *self, GFile *sysroot, gboolean if_not_exists, 
   return TRUE;
 }
 
+static gboolean
+impl_repo_remote_add (OstreeRepo *self, GFile *sysroot, gboolean if_not_exists, const char *name,
+                      const char *url, GVariant *options, GCancellable *cancellable, GError **error)
+{
+  g_return_val_if_fail (name != NULL, FALSE);
+  g_return_val_if_fail (options == NULL || g_variant_is_of_type (options, G_VARIANT_TYPE ("a{sv}")),
+                        FALSE);
+
+  if (!ostree_validate_remote_name (name, error))
+    return FALSE;
+
+  glnx_autofd int config_lock_fd = -1;
+  if (!_ostree_repo_acquire_aux_lock (self, ".config.lock", &config_lock_fd, cancellable, error))
+    return FALSE;
+  if (self->writable && (sysroot == NULL || !self->add_remotes_config_dir)
+      && !ostree_repo_reload_config (self, cancellable, error))
+    return FALSE;
+  return impl_repo_remote_add_locked (self, sysroot, if_not_exists, name, url, options, cancellable,
+                                      error);
+}
+
 /**
  * ostree_repo_remote_add:
  * @self: Repo
@@ -1823,6 +1838,13 @@ impl_repo_remote_delete (OstreeRepo *self, GFile *sysroot, gboolean if_exists, c
   g_return_val_if_fail (name != NULL, FALSE);
 
   if (!ostree_validate_remote_name (name, error))
+    return FALSE;
+
+  glnx_autofd int config_lock_fd = -1;
+  if (!_ostree_repo_acquire_aux_lock (self, ".config.lock", &config_lock_fd, cancellable, error))
+    return FALSE;
+  if (self->writable && (sysroot == NULL || !self->add_remotes_config_dir)
+      && !ostree_repo_reload_config (self, cancellable, error))
     return FALSE;
 
   g_autoptr (OstreeRemote) remote = NULL;
@@ -1897,6 +1919,13 @@ impl_repo_remote_replace (OstreeRepo *self, GFile *sysroot, const char *name, co
   if (!ostree_validate_remote_name (name, error))
     return FALSE;
 
+  glnx_autofd int config_lock_fd = -1;
+  if (!_ostree_repo_acquire_aux_lock (self, ".config.lock", &config_lock_fd, cancellable, error))
+    return FALSE;
+  if (self->writable && (sysroot == NULL || !self->add_remotes_config_dir)
+      && !ostree_repo_reload_config (self, cancellable, error))
+    return FALSE;
+
   g_autoptr (GError) local_error = NULL;
   g_autoptr (OstreeRemote) remote = _ostree_repo_get_remote (self, name, &local_error);
   if (remote == NULL)
@@ -1907,7 +1936,8 @@ impl_repo_remote_replace (OstreeRepo *self, GFile *sysroot, const char *name, co
           return FALSE;
         }
       g_clear_error (&local_error);
-      if (!impl_repo_remote_add (self, sysroot, FALSE, name, url, options, cancellable, error))
+      if (!impl_repo_remote_add_locked (self, sysroot, FALSE, name, url, options, cancellable,
+                                        error))
         return FALSE;
     }
   else
@@ -3152,9 +3182,10 @@ reload_core_config (OstreeRepo *self, GCancellable *cancellable, GError **error)
     if (!ot_keyfile_get_boolean_with_default (self->config, "core", "locking", TRUE, &locking,
                                               error))
       return FALSE;
+    gint new_lock_timeout_seconds;
     if (!locking)
       {
-        self->lock_timeout_seconds = _OSTREE_REPO_LOCK_DISABLED;
+        new_lock_timeout_seconds = _OSTREE_REPO_LOCK_DISABLED;
       }
     else
       {
@@ -3164,8 +3195,13 @@ reload_core_config (OstreeRepo *self, GCancellable *cancellable, GError **error)
                                                 &lock_timeout_seconds, error))
           return FALSE;
 
-        self->lock_timeout_seconds = g_ascii_strtoll (lock_timeout_seconds, NULL, 10);
+        new_lock_timeout_seconds = g_ascii_strtoll (lock_timeout_seconds, NULL, 10);
       }
+    /* Never change lock_timeout_seconds while any repo lock is held. */
+    g_mutex_lock (&self->lock.mutex);
+    if (self->lock.shared == 0 && self->lock.exclusive == 0)
+      self->lock_timeout_seconds = new_lock_timeout_seconds;
+    g_mutex_unlock (&self->lock.mutex);
   }
 
   {

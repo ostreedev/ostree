@@ -21,6 +21,7 @@
 
 #include "config.h"
 
+#include "ostree-repo-private.h"
 #include "ostree.h"
 #include "ot-builtins.h"
 #include "otutil.h"
@@ -113,6 +114,10 @@ ostree_builtin_config (int argc, char **argv, OstreeCommandInvocation *invocatio
             return FALSE;
         }
 
+      glnx_autofd int config_lock_fd = -1;
+      if (!_ostree_repo_lock_config_and_reload (repo, &config_lock_fd, cancellable, error))
+        return FALSE;
+
       config = ostree_repo_copy_config (repo);
       g_key_file_set_string (config, section, key, value);
 
@@ -178,6 +183,10 @@ ostree_builtin_config (int argc, char **argv, OstreeCommandInvocation *invocatio
           if (!split_key_string (section_key, &section, &key, error))
             return FALSE;
         }
+
+      glnx_autofd int config_lock_fd = -1;
+      if (!_ostree_repo_lock_config_and_reload (repo, &config_lock_fd, cancellable, error))
+        return FALSE;
 
       config = ostree_repo_copy_config (repo);
       if (!g_key_file_remove_key (config, section, key, &local_error))

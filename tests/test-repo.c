@@ -840,6 +840,77 @@ test_repo_lock_summary_concurrent (Fixture *fixture, gconstpointer test_data)
 }
 #endif
 
+typedef struct
+{
+  int repo_dfd;
+  guint thread_id;
+  GError *error;
+} ConfigRaceArgs;
+
+static gpointer
+config_race_worker (gpointer user_data)
+{
+  ConfigRaceArgs *args = user_data;
+  g_autoptr (OstreeRepo) repo = ostree_repo_open_at (args->repo_dfd, "repo", NULL, &args->error);
+  if (repo == NULL)
+    return NULL;
+
+  for (guint i = 0; i < 5; i++)
+    {
+      g_autofree char *name = g_strdup_printf ("remote-%u-%u", args->thread_id, i);
+      g_autofree char *url = g_strdup_printf ("https://example.com/%u/%u", args->thread_id, i);
+      if (!ostree_repo_remote_add (repo, name, url, NULL, NULL, &args->error))
+        return NULL;
+    }
+
+  return NULL;
+}
+
+static void
+test_repo_lock_config_concurrent (Fixture *fixture, gconstpointer test_data)
+{
+  g_autoptr (GError) error = NULL;
+  g_autoptr (OstreeRepo) repo = ostree_repo_create_at (
+      fixture->tmpdir.fd, "repo", OSTREE_REPO_MODE_ARCHIVE, NULL, NULL, &error);
+  g_assert_no_error (error);
+
+  /* Exercise concurrent remote additions under default lock-timeout-secs. */
+  const guint n_threads = 8;
+  ConfigRaceArgs args[8] = { 0 };
+  GThread *threads[8];
+
+  for (guint t = 0; t < n_threads; t++)
+    {
+      args[t].repo_dfd = fixture->tmpdir.fd;
+      args[t].thread_id = t;
+      threads[t] = g_thread_new ("config-race", config_race_worker, &args[t]);
+    }
+  for (guint t = 0; t < n_threads; t++)
+    {
+      g_thread_join (threads[t]);
+      g_assert_no_error (args[t].error);
+    }
+
+  g_autoptr (OstreeRepo) check = ostree_repo_open_at (fixture->tmpdir.fd, "repo", NULL, &error);
+  g_assert_no_error (error);
+  guint n_remotes = 0;
+  g_auto (GStrv) remotes = ostree_repo_remote_list (check, &n_remotes);
+  g_assert_cmpuint (n_remotes, ==, n_threads * 5);
+
+  /* Also verify toggling core.locking on disk while a repo lock is held does
+   * not corrupt lock_timeout_seconds on reload. */
+  g_assert_true (ostree_repo_lock_push (check, OSTREE_REPO_LOCK_SHARED, NULL, &error));
+  g_assert_no_error (error);
+  gint saved_timeout = check->lock_timeout_seconds;
+  g_autoptr (GKeyFile) toggled = ostree_repo_copy_config (check);
+  g_key_file_set_boolean (toggled, "core", "locking", FALSE);
+  g_assert_true (ostree_repo_write_config_and_reload (check, toggled, &error));
+  g_assert_no_error (error);
+  g_assert_cmpint (check->lock_timeout_seconds, ==, saved_timeout);
+  g_assert_true (ostree_repo_lock_pop (check, OSTREE_REPO_LOCK_SHARED, NULL, &error));
+  g_assert_no_error (error);
+}
+
 /* Test that writing duplicate content objects within a single transaction does
  * not spuriously trigger the min-free-space check.
  */
@@ -1387,6 +1458,8 @@ main (int argc, char **argv)
   g_test_add ("/repo/lock/summary-concurrent", Fixture, NULL, setup,
               test_repo_lock_summary_concurrent, teardown);
 #endif
+  g_test_add ("/repo/lock/config-concurrent", Fixture, NULL, setup,
+              test_repo_lock_config_concurrent, teardown);
 
   return g_test_run ();
 }

@@ -275,6 +275,15 @@ _ostree_repo_acquire_aux_lock (OstreeRepo *self, const char *lock_name, int *out
                           cancellable, error);
 }
 
+static inline gboolean
+_ostree_repo_lock_config_and_reload (OstreeRepo *repo, int *out_fd, GCancellable *cancellable,
+                                     GError **error)
+{
+  if (!_ostree_repo_acquire_aux_lock (repo, ".config.lock", out_fd, cancellable, error))
+    return FALSE;
+  return ostree_repo_reload_config (repo, cancellable, error);
+}
+
 typedef struct
 {
   dev_t dev;
